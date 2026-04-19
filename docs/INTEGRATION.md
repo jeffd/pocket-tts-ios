@@ -60,7 +60,11 @@ YourApp.app/
         ├── fantine.safetensors
         ├── cosette.safetensors
         ├── eponine.safetensors
-        └── azelma.safetensors
+        ├── azelma.safetensors
+        ├── bill_boerst.safetensors
+        ├── caro_davy.safetensors
+        ├── peter_yearsley.safetensors
+        └── stuart_bell.safetensors
 ```
 
 ### Adding to Xcode
@@ -87,7 +91,7 @@ let engine = try PocketTTSEngine(modelPath: modelPath)
 
 // Configure voice and settings
 let config = TTSConfig(
-    voiceIndex: 0,      // 0-7 for different voices
+    voiceIndex: 0,      // 0-11 for different voices
     temperature: 0.7,   // 0.0-1.0, higher = more variation
     speed: 1.0          // 0.5-2.0, speech rate
 )
@@ -135,6 +139,10 @@ let result = try await tts.synthesize(text: "Hello, world!")
 | 5     | Cosette  | Female voice |
 | 6     | Eponine  | Female voice |
 | 7     | Azelma   | Female voice |
+| 8     | Bill Boerst | Male voice |
+| 9     | Caro Davy | Female voice |
+| 10    | Peter Yearsley | Male voice |
+| 11    | Stuart Bell | Male voice |
 
 ### Configuration Presets
 

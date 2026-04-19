@@ -109,6 +109,30 @@ impl Default for MimiConfig {
     }
 }
 
+/// Pad for a convolution to ensure the last window is full (matches Python pad_for_conv1d).
+fn pad_for_conv1d(x: &Tensor, kernel_size: usize, stride: usize) -> Result<Tensor> {
+    let length = x.dim(2)? as f64;
+    let kernel = kernel_size as f64;
+    let stride = stride as f64;
+
+    let n_frames = (length - kernel) / stride + 1.0;
+    let ideal_length = (n_frames.ceil() - 1.0) * stride + kernel;
+    let extra = (ideal_length - length).max(0.0).round() as usize;
+
+    if extra == 0 {
+        Ok(x.clone())
+    } else {
+        x.pad_with_zeros(2, 0, extra)
+    }
+}
+
+/// Padding mode for Mimi convs
+#[derive(Debug, Clone, Copy)]
+enum PadMode {
+    Constant,
+    Replicate,
+}
+
 /// Conv1d layer for the decoder
 #[derive(Debug)]
 struct Conv1d {
@@ -117,6 +141,7 @@ struct Conv1d {
     kernel_size: usize,
     stride: usize,
     padding: usize,
+    pad_mode: PadMode,
 }
 
 impl Conv1d {
@@ -129,6 +154,7 @@ impl Conv1d {
             kernel_size,
             stride: 1,
             padding: (kernel_size - 1) / 2,
+            pad_mode: PadMode::Constant,
         })
     }
 
@@ -140,14 +166,75 @@ impl Conv1d {
             kernel_size,
             stride: 1,
             padding: (kernel_size - 1) / 2,
+            pad_mode: PadMode::Constant,
+        })
+    }
+
+    fn new_with_stride_pad(
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: usize,
+        stride: usize,
+        pad_mode: PadMode,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let weight = vb.get((out_channels, in_channels, kernel_size), "weight")?;
+        let bias = vb.get(out_channels, "bias").ok();
+        Ok(Self {
+            weight,
+            bias,
+            kernel_size,
+            stride,
+            padding: 0,
+            pad_mode,
+        })
+    }
+
+    fn new_no_bias_with_stride_pad(
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: usize,
+        stride: usize,
+        pad_mode: PadMode,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let weight = vb.get((out_channels, in_channels, kernel_size), "weight")?;
+        Ok(Self {
+            weight,
+            bias: None,
+            kernel_size,
+            stride,
+            padding: 0,
+            pad_mode,
         })
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        // CAUSAL padding: pad only on the left (like Python SEANet)
-        // For kernel k and stride 1: causal_pad = k - 1
+        // Python StreamingConv1d behavior with constant/replicate padding.
+        if self.stride > 1 {
+            let seq_len = x.dim(2)?;
+            if seq_len % self.stride != 0 {
+                return Err(candle_core::Error::Msg(format!(
+                    "Conv1d input length {} not divisible by stride {}",
+                    seq_len, self.stride
+                )));
+            }
+        }
+
+        // CAUSAL padding: pad only on the left (kernel - stride)
         let causal_pad = self.kernel_size - self.stride;
-        let x = x.pad_with_zeros(2, causal_pad, 0)?; // left pad, no right pad
+        let x = if causal_pad == 0 {
+            x.clone()
+        } else {
+            match self.pad_mode {
+                PadMode::Constant => x.pad_with_zeros(2, causal_pad, 0)?,
+                PadMode::Replicate => {
+                    let first = x.narrow(2, 0, 1)?;
+                    let pad = first.repeat(&[1, 1, causal_pad])?;
+                    Tensor::cat(&[&pad, x], 2)?
+                },
+            }
+        };
         let x = x.conv1d(&self.weight, 0, self.stride, 1, 1)?; // no built-in padding
         if let Some(bias) = &self.bias {
             let bias = bias.unsqueeze(0)?.unsqueeze(2)?;
@@ -846,6 +933,149 @@ impl DecoderTransformer {
     }
 }
 
+/// Encoder transformer layer with causal + context-limited attention
+#[derive(Debug)]
+struct EncoderTransformerLayer {
+    norm1: LayerNorm,
+    norm2: LayerNorm,
+    in_proj: candle_nn::Linear,
+    out_proj: candle_nn::Linear,
+    linear1: candle_nn::Linear,
+    linear2: candle_nn::Linear,
+    layer_scale_1: Tensor,
+    layer_scale_2: Tensor,
+    num_heads: usize,
+    head_dim: usize,
+    context: usize,
+}
+
+impl EncoderTransformerLayer {
+    fn new(dim: usize, num_heads: usize, context: usize, vb: VarBuilder) -> Result<Self> {
+        let head_dim = dim / num_heads;
+
+        let norm1 = LayerNorm::new(dim, 1e-5, vb.pp("norm1"))?;
+        let norm2 = LayerNorm::new(dim, 1e-5, vb.pp("norm2"))?;
+
+        let in_proj = candle_nn::linear_no_bias(dim, dim * 3, vb.pp("self_attn.in_proj"))?;
+        let out_proj = candle_nn::linear_no_bias(dim, dim, vb.pp("self_attn.out_proj"))?;
+
+        let linear1 = candle_nn::linear_no_bias(dim, dim * 4, vb.pp("linear1"))?;
+        let linear2 = candle_nn::linear_no_bias(dim * 4, dim, vb.pp("linear2"))?;
+
+        let layer_scale_1 = vb.get(dim, "layer_scale_1.scale")?;
+        let layer_scale_2 = vb.get(dim, "layer_scale_2.scale")?;
+
+        Ok(Self {
+            norm1,
+            norm2,
+            in_proj,
+            out_proj,
+            linear1,
+            linear2,
+            layer_scale_1,
+            layer_scale_2,
+            num_heads,
+            head_dim,
+            context,
+        })
+    }
+
+    fn forward(&self, x: &Tensor, rope: &crate::modules::rotary::RotaryEmbedding) -> Result<Tensor> {
+        let (batch, seq, dim) = x.dims3()?;
+
+        let h = self.norm1.forward(x)?;
+        let qkv = self.in_proj.forward(&h)?;
+        let qkv = qkv.reshape((batch, seq, 3, self.num_heads, self.head_dim))?;
+        let qkv = qkv.permute((2, 0, 3, 1, 4))?;
+
+        let q = qkv.get(0)?;
+        let k = qkv.get(1)?;
+        let v = qkv.get(2)?;
+
+        let q = q.permute((0, 2, 1, 3))?;
+        let k = k.permute((0, 2, 1, 3))?;
+        let (q, k) = rope.forward(&q, &k, 0)?;
+        let q = q.permute((0, 2, 1, 3))?;
+        let k = k.permute((0, 2, 1, 3))?;
+
+        let scale = (self.head_dim as f64).sqrt();
+        let attn = q.matmul(&k.transpose(2, 3)?)?;
+        let attn = (attn / scale)?;
+
+        let mask = Self::create_causal_context_mask(seq, self.context, x.device())?;
+        let attn = attn.broadcast_add(&mask)?;
+
+        let attn = candle_nn::ops::softmax(&attn, 3)?;
+        let attn_out = attn.matmul(&v)?;
+
+        let attn_out = attn_out.permute((0, 2, 1, 3))?;
+        let attn_out = attn_out.reshape((batch, seq, dim))?;
+        let attn_out = self.out_proj.forward(&attn_out)?;
+
+        let attn_out = attn_out.broadcast_mul(&self.layer_scale_1)?;
+        let x = (x + attn_out)?;
+
+        let h = self.norm2.forward(&x)?;
+        let h = self.linear1.forward(&h)?;
+        let h = h.gelu_erf()?;
+        let h = self.linear2.forward(&h)?;
+
+        let h = h.broadcast_mul(&self.layer_scale_2)?;
+        x + h
+    }
+
+    fn create_causal_context_mask(seq_len: usize, context: usize, device: &Device) -> Result<Tensor> {
+        let mut mask = Vec::with_capacity(seq_len * seq_len);
+        for i in 0..seq_len {
+            let start = i.saturating_add(1).saturating_sub(context);
+            for j in 0..seq_len {
+                if j <= i && j >= start {
+                    mask.push(0.0);
+                } else {
+                    mask.push(f32::NEG_INFINITY);
+                }
+            }
+        }
+        Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)
+    }
+}
+
+/// Encoder transformer (causal + context-limited)
+#[derive(Debug)]
+struct EncoderTransformer {
+    layers: Vec<EncoderTransformerLayer>,
+    rope: crate::modules::rotary::RotaryEmbedding,
+}
+
+impl EncoderTransformer {
+    fn new(dim: usize, num_layers: usize, context: usize, vb: VarBuilder) -> Result<Self> {
+        let num_heads = 8;
+        let head_dim = dim / num_heads;
+        let device = vb.device();
+
+        let rope = crate::modules::rotary::RotaryEmbedding::new(head_dim, 8192, 10000.0, device)?;
+
+        let mut layers = Vec::with_capacity(num_layers);
+        for i in 0..num_layers {
+            layers.push(EncoderTransformerLayer::new(
+                dim,
+                num_heads,
+                context,
+                vb.pp(format!("transformer.layers.{}", i)),
+            )?);
+        }
+        Ok(Self { layers, rope })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let mut x = x.clone();
+        for layer in &self.layers {
+            x = layer.forward(&x, &self.rope)?;
+        }
+        Ok(x)
+    }
+}
+
 /// SEANet-style decoder
 #[derive(Debug)]
 struct SEANetDecoder {
@@ -935,6 +1165,60 @@ impl SEANetDecoder {
 
         // Use streaming mode for output conv (causal context)
         self.output_conv.forward_streaming(&x, &mut state.output_conv_state)
+    }
+}
+
+/// SEANet-style encoder
+#[derive(Debug)]
+struct SEANetEncoder {
+    input_conv: Conv1d,
+    downsample_blocks: Vec<(ResidualBlock, Conv1d)>,
+    output_conv: Conv1d,
+}
+
+impl SEANetEncoder {
+    fn new(vb: VarBuilder) -> Result<Self> {
+        // model.0.conv: 1 -> 64, k=7
+        let input_conv = Conv1d::new_with_stride_pad(1, 64, 7, 1, PadMode::Constant, vb.pp("model.0.conv"))?;
+
+        let mut downsample_blocks = Vec::new();
+
+        // model.1.block + model.3.conv: 64 -> 128, k=8, stride=4
+        let block1 = ResidualBlock::new(64, vb.pp("model.1.block"))?;
+        let conv1 = Conv1d::new_with_stride_pad(64, 128, 8, 4, PadMode::Constant, vb.pp("model.3.conv"))?;
+        downsample_blocks.push((block1, conv1));
+
+        // model.4.block + model.6.conv: 128 -> 256, k=10, stride=5
+        let block2 = ResidualBlock::new(128, vb.pp("model.4.block"))?;
+        let conv2 = Conv1d::new_with_stride_pad(128, 256, 10, 5, PadMode::Constant, vb.pp("model.6.conv"))?;
+        downsample_blocks.push((block2, conv2));
+
+        // model.7.block + model.9.conv: 256 -> 512, k=12, stride=6
+        let block3 = ResidualBlock::new(256, vb.pp("model.7.block"))?;
+        let conv3 = Conv1d::new_with_stride_pad(256, 512, 12, 6, PadMode::Constant, vb.pp("model.9.conv"))?;
+        downsample_blocks.push((block3, conv3));
+
+        // model.11.conv: 512 -> 512, k=3
+        let output_conv = Conv1d::new_with_stride_pad(512, 512, 3, 1, PadMode::Constant, vb.pp("model.11.conv"))?;
+
+        Ok(Self {
+            input_conv,
+            downsample_blocks,
+            output_conv,
+        })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let mut x = self.input_conv.forward(x)?;
+
+        for (res_block, downsample) in &self.downsample_blocks {
+            x = res_block.forward(&x)?;
+            x = x.elu(1.0)?;
+            x = downsample.forward(&x)?;
+        }
+
+        x = x.elu(1.0)?;
+        self.output_conv.forward(&x)
     }
 }
 
@@ -1620,5 +1904,82 @@ impl MimiDecoder {
 
     pub fn sample_rate(&self) -> usize {
         self.config.sample_rate
+    }
+}
+
+/// Mimi VAE Encoder
+///
+/// Converts audio waveforms to Mimi latents (for voice cloning).
+#[derive(Debug)]
+pub struct MimiEncoder {
+    encoder: SEANetEncoder,
+    encoder_transformer: EncoderTransformer,
+    downsample: Option<Conv1d>,
+    frame_size: usize,
+}
+
+impl MimiEncoder {
+    pub fn new(config: MimiConfig, vb: VarBuilder) -> Result<Self> {
+        let encoder = SEANetEncoder::new(vb.pp("encoder"))?;
+
+        // Context window from config (b6369a24 uses 250)
+        let encoder_transformer = EncoderTransformer::new(
+            config.mimi_dim,
+            config.num_transformer_layers,
+            250,
+            vb.pp("encoder_transformer"),
+        )?;
+
+        // SEANet ratios [6, 5, 4] -> hop length 120
+        let hop_length = 6 * 5 * 4;
+        let frame_size = ((config.sample_rate as f32) / config.frame_rate).round() as usize;
+        if frame_size % hop_length != 0 {
+            return Err(candle_core::Error::Msg(format!(
+                "Invalid frame_size {} for hop_length {}",
+                frame_size, hop_length
+            )));
+        }
+        let downsample_stride = frame_size / hop_length;
+
+        let downsample = if downsample_stride > 1 {
+            Some(Conv1d::new_no_bias_with_stride_pad(
+                config.mimi_dim,
+                config.mimi_dim,
+                downsample_stride * 2,
+                downsample_stride,
+                PadMode::Replicate,
+                vb.pp("downsample.conv.conv"),
+            )?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            encoder,
+            encoder_transformer,
+            downsample,
+            frame_size,
+        })
+    }
+
+    /// Encode audio to Mimi latents
+    ///
+    /// Input: [batch, channels, samples]
+    /// Output: [batch, 512, frames]
+    pub fn encode_to_latent(&self, audio: &Tensor) -> Result<Tensor> {
+        let padded = pad_for_conv1d(audio, self.frame_size, self.frame_size)?;
+
+        let mut emb = self.encoder.forward(&padded)?;
+
+        // Encoder transformer expects [B, T, D]
+        let emb_t = emb.transpose(1, 2)?;
+        let emb_t = self.encoder_transformer.forward(&emb_t)?;
+        emb = emb_t.transpose(1, 2)?;
+
+        if let Some(downsample) = &self.downsample {
+            emb = downsample.forward(&emb)?;
+        }
+
+        Ok(emb)
     }
 }

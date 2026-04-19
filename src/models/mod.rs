@@ -9,5 +9,5 @@ pub mod mimi;
 pub mod pocket_tts;
 
 pub use flowlm::FlowLM;
-pub use mimi::MimiDecoder;
+pub use mimi::{MimiDecoder, MimiEncoder};
 pub use pocket_tts::PocketTTSModel;

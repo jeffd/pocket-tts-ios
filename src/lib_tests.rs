@@ -25,7 +25,7 @@ mod tests {
     #[test]
     fn test_available_voices_count() {
         let voices = available_voices();
-        assert_eq!(voices.len(), 8, "Should have 8 built-in voices");
+        assert_eq!(voices.len(), 12, "Should have 12 built-in voices");
     }
 
     #[test]
@@ -40,7 +40,18 @@ mod tests {
     fn test_available_voices_names() {
         let voices = available_voices();
         let expected_names = [
-            "Alba", "Marius", "Javert", "Jean", "Fantine", "Cosette", "Eponine", "Azelma",
+            "Alba",
+            "Marius",
+            "Javert",
+            "Jean",
+            "Fantine",
+            "Cosette",
+            "Eponine",
+            "Azelma",
+            "Bill Boerst",
+            "Caro Davy",
+            "Peter Yearsley",
+            "Stuart Bell",
         ];
 
         for (voice, expected) in voices.iter().zip(expected_names.iter()) {
@@ -51,11 +62,8 @@ mod tests {
     #[test]
     fn test_available_voices_genders() {
         let voices = available_voices();
-
-        // Alba, Fantine, Cosette, Eponine, Azelma are female
-        // Marius, Javert, Jean are male
-        let female_indices = [0, 4, 5, 6, 7];
-        let male_indices = [1, 2, 3];
+        let female_indices = [4, 5, 6, 7, 9];
+        let male_indices = [0, 1, 2, 3, 8, 10, 11];
 
         for voice in &voices {
             if female_indices.contains(&(voice.index as usize)) {
@@ -72,6 +80,31 @@ mod tests {
 
         for voice in &voices {
             assert!(!voice.description.is_empty(), "Voice {} should have a description", voice.name);
+        }
+    }
+
+    #[test]
+    fn test_available_voices_have_stable_identity_metadata() {
+        let voices = available_voices();
+        let expected = [
+            (0, "alba", "reading"),
+            (1, "marius", "legacy"),
+            (2, "javert", "legacy"),
+            (3, "jean", "conversation"),
+            (4, "fantine", "reading"),
+            (5, "cosette", "legacy"),
+            (6, "eponine", "reading"),
+            (7, "azelma", "reading"),
+            (8, "bill_boerst", "reading"),
+            (9, "caro_davy", "reading"),
+            (10, "peter_yearsley", "reading"),
+            (11, "stuart_bell", "reading"),
+        ];
+
+        for (voice, (index, slug, style)) in voices.iter().zip(expected.iter()) {
+            assert_eq!(voice.index, *index);
+            assert_eq!(voice.slug, *slug);
+            assert_eq!(voice.style, *style);
         }
     }
 

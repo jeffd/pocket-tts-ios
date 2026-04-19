@@ -121,7 +121,7 @@ mod attention_tests {
 mod mlp_tests {
     #[test]
     fn test_mlp_sampler_step_clamping() {
-        // Test that consistency steps are clamped to 1-4
+        // Test that consistency steps are clamped to 1-5
         use crate::modules::mlp::MLPSampler;
 
         // We can't easily test the full sampler without weights,

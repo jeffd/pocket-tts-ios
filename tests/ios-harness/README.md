@@ -10,7 +10,7 @@ The screenshot above shows the PocketTTS Demo app after completing a synthesis:
 
 - **System Resources** panel displays real-time memory usage, CPU load, and thermal state
 - **Text Input** field where you enter text to synthesize
-- **Voice Selector** with 8 built-in voices (segmented control)
+- **Voice Selector** with 12 built-in voices
 - **Status Bar** shows model load time and synthesis results
 - **Performance Metrics** display synthesis time, audio duration, and real-time factor (RTF)
 - **Synthesize Button** triggers TTS generation
@@ -20,7 +20,7 @@ The screenshot above shows the PocketTTS Demo app after completing a synthesis:
 ## Features
 
 - **Text-to-Speech Synthesis**: Enter any text and synthesize speech
-- **Voice Selection**: Choose from 8 built-in voices (Alba, Marius, Javert, Jean, Fantine, Cosette, Eponine, Azelma)
+- **Voice Selection**: Choose from 12 built-in voices (Alba, Marius, Javert, Jean, Fantine, Cosette, Eponine, Azelma, Bill Boerst, Caro Davy, Peter Yearsley, Stuart Bell)
 - **Real-time Resource Monitoring**:
   - Memory usage (system and app)
   - CPU utilization
@@ -135,7 +135,7 @@ class PocketTtsEngine {
 
 // Configuration
 struct TtsConfig {
-    var voiceIndex: UInt32       // 0-7 for built-in voices
+    var voiceIndex: UInt32       // 0-11 for built-in voices
     var temperature: Float       // Sampling temperature (default: 0.7)
     var topP: Float              // Nucleus sampling (default: 0.9)
     var speed: Float             // Playback speed (default: 1.0)
@@ -317,6 +317,10 @@ ld: framework not found PocketTTS
 | 5 | Cosette | Female | Young, bright tone |
 | 6 | Eponine | Female | Rich, dramatic voice |
 | 7 | Azelma | Female | Light, cheerful delivery |
+| 8 | Bill Boerst | Male | Measured reading voice |
+| 9 | Caro Davy | Female | Warm reading voice |
+| 10 | Peter Yearsley | Male | Steady reading voice |
+| 11 | Stuart Bell | Male | Calm reading voice |
 
 ## Development
 

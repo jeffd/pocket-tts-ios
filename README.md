@@ -34,7 +34,7 @@ A full-featured iOS demo app is included for testing and validation.
 </a>
 
 The demo app includes:
-- **Text-to-Speech Synthesis** with all 8 built-in voices
+- **Text-to-Speech Synthesis** with all 12 built-in voices
 - **Real-time Resource Monitoring** (memory, CPU, thermal state)
 - **Performance Metrics** (synthesis time, audio duration, RTF)
 - **Waveform Visualization** of generated audio
@@ -134,12 +134,16 @@ kyutai-pocket-ios/
     ├── fantine.safetensors
     ├── cosette.safetensors
     ├── eponine.safetensors
-    └── azelma.safetensors
+    ├── azelma.safetensors
+    ├── bill_boerst.safetensors
+    ├── caro_davy.safetensors
+    ├── peter_yearsley.safetensors
+    └── stuart_bell.safetensors
 ```
 
 ## Features
 
-- **8 Built-in Voices**: Alba, Marius, Javert, Jean, Fantine, Cosette, Eponine, Azelma
+- **12 Built-in Voices**: Alba, Marius, Javert, Jean, Fantine, Cosette, Eponine, Azelma, Bill Boerst, Caro Davy, Peter Yearsley, Stuart Bell
 - **Streaming Synthesis**: Low-latency audio generation with overlap-add
 - **Configurable**: Temperature, top-p, speed, consistency steps
 - **CPU Optimized**: Designed for efficient CPU inference

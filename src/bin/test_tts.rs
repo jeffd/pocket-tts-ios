@@ -16,6 +16,7 @@
 //!   - voices/ directory with voice embeddings
 
 use std::env;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read as IoRead, Write};
 use std::path::{Path, PathBuf};
@@ -23,12 +24,14 @@ use std::time::Instant;
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
-use hound::{WavSpec, WavWriter};
+use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 
 // Import from the library (requires rlib crate-type)
+use pocket_tts_ios::audio;
 use pocket_tts_ios::config::TTSConfig;
 use pocket_tts_ios::models::mimi::{MimiConfig, MimiDecoder};
 use pocket_tts_ios::models::pocket_tts::PocketTTSModel;
+use pocket_tts_ios::modules::embeddings::VoiceEmbedding;
 
 /// Write latents to .npy format for Python compatibility
 fn write_npy(path: &Path, data: &[f32], shape: &[usize; 3]) -> Result<(), Box<dyn std::error::Error>> {
@@ -68,6 +71,36 @@ fn write_npy(path: &Path, data: &[f32], shape: &[usize; 3]) -> Result<(), Box<dy
     file.write_all(b"\n")?;
 
     // Write data as little-endian f32
+    for &val in data {
+        file.write_all(&val.to_le_bytes())?;
+    }
+
+    Ok(())
+}
+
+/// Write 2D data to .npy format for Python compatibility
+fn write_npy_2d(path: &Path, data: &[f32], rows: usize, cols: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let mut file = File::create(path)?;
+
+    file.write_all(&[0x93, b'N', b'U', b'M', b'P', b'Y'])?;
+    file.write_all(&[0x01, 0x00])?;
+
+    let header = format!(
+        "{{'descr': '<f4', 'fortran_order': False, 'shape': ({}, {}), }}",
+        rows, cols
+    );
+    let prefix_len = 10;
+    let total_header_len = prefix_len + header.len() + 1;
+    let padding_needed = (64 - (total_header_len % 64)) % 64;
+    let padded_header_len = header.len() + padding_needed + 1;
+
+    file.write_all(&(padded_header_len as u16).to_le_bytes())?;
+    file.write_all(header.as_bytes())?;
+    for _ in 0..padding_needed {
+        file.write_all(b" ")?;
+    }
+    file.write_all(b"\n")?;
+
     for &val in data {
         file.write_all(&val.to_le_bytes())?;
     }
@@ -188,9 +221,14 @@ fn main() {
     let mut consistency_steps: Option<u32> = None;
     let mut speed: Option<f32> = None;
     let mut seed: Option<u32> = None;
+    let mut voice_index: Option<u32> = None;
     let mut noise_dir: Option<PathBuf> = None;
     let mut noise_phrase_id: String = "phrase_00".to_string();
     let mut dump_mimi_dir: Option<PathBuf> = None;
+    let mut voice_embedding_path: Option<PathBuf> = None;
+    let mut reference_wav_path: Option<PathBuf> = None;
+    let mut export_voice_embedding_path: Option<PathBuf> = None;
+    let mut export_voice_safetensors_path: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -279,6 +317,12 @@ fn main() {
                     i += 1;
                 }
             },
+            "--voice-index" => {
+                if i + 1 < args.len() {
+                    voice_index = Some(args[i + 1].parse().expect("Invalid voice-index value"));
+                    i += 1;
+                }
+            },
             "--noise-dir" => {
                 if i + 1 < args.len() {
                     noise_dir = Some(PathBuf::from(&args[i + 1]));
@@ -294,6 +338,30 @@ fn main() {
             "--dump-mimi" => {
                 if i + 1 < args.len() {
                     dump_mimi_dir = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                }
+            },
+            "--voice-embedding" => {
+                if i + 1 < args.len() {
+                    voice_embedding_path = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                }
+            },
+            "--reference-wav" => {
+                if i + 1 < args.len() {
+                    reference_wav_path = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                }
+            },
+            "--export-voice-embedding" => {
+                if i + 1 < args.len() {
+                    export_voice_embedding_path = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                }
+            },
+            "--export-voice-safetensors" => {
+                if i + 1 < args.len() {
+                    export_voice_safetensors_path = Some(PathBuf::from(&args[i + 1]));
                     i += 1;
                 }
             },
@@ -328,6 +396,29 @@ fn main() {
         tts_config.seed = v;
         tts_config.use_fixed_seed = true;
     }
+    if let Some(v) = voice_index {
+        tts_config.voice_index = v;
+    }
+
+    if let Some(export_path) = export_voice_embedding_path.as_deref() {
+        run_export_voice_embedding(
+            &model_dir,
+            export_path,
+            voice_embedding_path.as_deref(),
+            reference_wav_path.as_deref(),
+        );
+        return;
+    }
+
+    if let Some(export_path) = export_voice_safetensors_path.as_deref() {
+        run_export_voice_safetensors(
+            &model_dir,
+            export_path,
+            voice_embedding_path.as_deref(),
+            reference_wav_path.as_deref(),
+        );
+        return;
+    }
 
     // Run in validation mode, latent-load mode, or single-phrase mode
     if test_mimi_trace {
@@ -353,6 +444,7 @@ fn main() {
             noise_dir.as_deref(),
             &noise_phrase_id,
             dump_mimi_dir.as_deref(),
+            voice_embedding_path.as_deref(),
         );
     }
 }
@@ -505,6 +597,7 @@ fn run_single_phrase(
     noise_dir: Option<&Path>,
     noise_phrase_id: &str,
     dump_mimi_dir: Option<&Path>,
+    voice_embedding_path: Option<&Path>,
 ) {
     println!("Configuration:");
     println!("  Model directory: {}", model_dir.display());
@@ -521,8 +614,18 @@ fn run_single_phrase(
     if let Some(nd) = noise_dir {
         println!("  Noise tensors dir: {}", nd.display());
     }
+    if let Some(path) = voice_embedding_path {
+        println!("  Voice embedding: {}", path.display());
+    }
 
     let mut model = load_model(model_dir);
+
+    if let Some(path) = voice_embedding_path {
+        if let Err(error) = model.set_custom_voice_from_file(path) {
+            eprintln!("ERROR: Failed to load voice embedding at {}: {:?}", path.display(), error);
+            std::process::exit(1);
+        }
+    }
 
     // Apply TTS configuration
     if let Err(e) = model.configure(config.clone()) {
@@ -699,6 +802,169 @@ fn load_model(model_dir: &Path) -> PocketTTSModel {
     println!("  Sample rate: {} Hz\n", model.sample_rate());
 
     model
+}
+
+fn load_wav_mono(path: &Path) -> Result<(Vec<f32>, u32), Box<dyn std::error::Error>> {
+    let mut reader = WavReader::open(path)?;
+    let spec = reader.spec();
+    let channels = spec.channels.max(1) as usize;
+
+    let interleaved: Vec<f32> = match spec.sample_format {
+        SampleFormat::Float => reader.samples::<f32>().collect::<Result<Vec<_>, _>>()?,
+        SampleFormat::Int => {
+            let scale = if spec.bits_per_sample > 0 {
+                (1_i64 << (spec.bits_per_sample - 1)) as f32
+            } else {
+                32768.0
+            };
+            reader
+                .samples::<i32>()
+                .map(|sample| sample.map(|value| value as f32 / scale))
+                .collect::<Result<Vec<_>, _>>()?
+        },
+    };
+
+    let samples = if channels == 1 {
+        interleaved
+    } else {
+        interleaved
+            .chunks(channels)
+            .map(|frame| frame.iter().copied().sum::<f32>() / channels as f32)
+            .collect()
+    };
+
+    Ok((samples, spec.sample_rate))
+}
+
+fn export_voice_embedding_npy(path: &Path, voice: &VoiceEmbedding) -> Result<(), Box<dyn std::error::Error>> {
+    let dims = voice.embedding().dims();
+    if dims.len() != 2 {
+        return Err(format!("Expected 2D voice embedding, got shape {:?}", dims).into());
+    }
+
+    let rows = dims[0];
+    let cols = dims[1];
+    let matrix = voice.embedding().to_vec2::<f32>()?;
+    let flattened: Vec<f32> = matrix.into_iter().flatten().collect();
+    write_npy_2d(path, &flattened, rows, cols)
+}
+
+fn export_voice_embedding_safetensors(path: &Path, voice: &VoiceEmbedding) -> Result<(), Box<dyn std::error::Error>> {
+    let dims = voice.embedding().dims();
+    if dims.len() != 2 {
+        return Err(format!("Expected 2D voice embedding, got shape {:?}", dims).into());
+    }
+
+    let rows = dims[0];
+    let cols = dims[1];
+    let matrix = voice.embedding().to_vec2::<f32>()?;
+    let flattened: Vec<f32> = matrix.into_iter().flatten().collect();
+    let bytes: Vec<u8> = flattened.iter().flat_map(|value| value.to_le_bytes()).collect();
+    let view = safetensors::tensor::TensorView::new(
+        safetensors::Dtype::F32,
+        vec![1, rows, cols],
+        &bytes,
+    )?;
+
+    let mut tensors = BTreeMap::new();
+    tensors.insert("audio_prompt", view);
+    safetensors::serialize_to_file(tensors, &None, path)?;
+    Ok(())
+}
+
+fn load_source_voice_embedding(
+    model: &PocketTTSModel,
+    voice_embedding_path: Option<&Path>,
+    reference_wav_path: Option<&Path>,
+) -> VoiceEmbedding {
+    let source_count = voice_embedding_path.is_some() as u8 + reference_wav_path.is_some() as u8;
+    if source_count != 1 {
+        eprintln!("ERROR: Provide exactly one source: either --voice-embedding PATH or --reference-wav PATH");
+        std::process::exit(1);
+    }
+    if let Some(path) = voice_embedding_path {
+        println!("Source embedding: {}", path.display());
+        match model.voice_embedding_from_file(path) {
+            Ok(voice) => voice,
+            Err(error) => {
+                eprintln!("ERROR: Failed to load voice embedding: {:?}", error);
+                std::process::exit(1);
+            },
+        }
+    } else if let Some(path) = reference_wav_path {
+        println!("Reference WAV: {}", path.display());
+        let (samples, sample_rate) = match load_wav_mono(path) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("ERROR: Failed to read reference WAV: {:?}", error);
+                std::process::exit(1);
+            },
+        };
+        let samples = if sample_rate != 24_000 {
+            match audio::resample(&samples, sample_rate, 24_000) {
+                Ok(resampled) => resampled,
+                Err(error) => {
+                    eprintln!("ERROR: Failed to resample reference WAV: {:?}", error);
+                    std::process::exit(1);
+                },
+            }
+        } else {
+            samples
+        };
+        match model.reference_voice_embedding(&samples) {
+            Ok(voice) => voice,
+            Err(error) => {
+                eprintln!("ERROR: Failed to derive reference voice embedding: {:?}", error);
+                std::process::exit(1);
+            },
+        }
+    } else {
+        unreachable!();
+    }
+}
+
+fn run_export_voice_embedding(
+    model_dir: &Path,
+    output_path: &Path,
+    voice_embedding_path: Option<&Path>,
+    reference_wav_path: Option<&Path>,
+) {
+    println!("=== EXPORT VOICE EMBEDDING ===\n");
+    println!("Model directory: {}", model_dir.display());
+    println!("Output path: {}", output_path.display());
+
+    let model = load_model(model_dir);
+    let voice = load_source_voice_embedding(&model, voice_embedding_path, reference_wav_path);
+
+    if let Err(error) = export_voice_embedding_npy(output_path, &voice) {
+        eprintln!("ERROR: Failed to export voice embedding: {:?}", error);
+        std::process::exit(1);
+    }
+
+    let dims = voice.embedding().dims();
+    println!("Exported voice embedding with shape {:?}.", dims);
+}
+
+fn run_export_voice_safetensors(
+    model_dir: &Path,
+    output_path: &Path,
+    voice_embedding_path: Option<&Path>,
+    reference_wav_path: Option<&Path>,
+) {
+    println!("=== EXPORT VOICE SAFETENSORS ===\n");
+    println!("Model directory: {}", model_dir.display());
+    println!("Output path: {}", output_path.display());
+
+    let model = load_model(model_dir);
+    let voice = load_source_voice_embedding(&model, voice_embedding_path, reference_wav_path);
+
+    if let Err(error) = export_voice_embedding_safetensors(output_path, &voice) {
+        eprintln!("ERROR: Failed to export voice safetensors: {:?}", error);
+        std::process::exit(1);
+    }
+
+    let dims = voice.embedding().dims();
+    println!("Exported voice safetensors with shape {:?}.", dims);
 }
 
 /// Write audio to WAV file
@@ -1094,9 +1360,14 @@ fn print_usage() {
     println!("  --json-report PATH         Write JSON report to file");
     println!("  --temperature FLOAT        Sampling temperature (0.0-1.0, default: 0.7)");
     println!("  --top-p FLOAT              Top-P nucleus sampling (0.1-1.0, default: 0.9)");
-    println!("  --consistency-steps INT    Consistency steps (1-4, default: 2)");
+    println!("  --consistency-steps INT    Consistency steps (1-5, default: 2)");
     println!("  --speed FLOAT              Speed multiplier (0.5-2.0, default: 1.0)");
     println!("  --seed INT                 Fixed random seed (enables deterministic mode)");
+    println!("  --voice-index INT          Built-in voice index (default: 0)");
+    println!("  --voice-embedding PATH     Use a safetensors voice embedding instead of a bundled voice");
+    println!("  --reference-wav PATH       Use a WAV file as reference audio");
+    println!("  --export-voice-embedding PATH  Export the selected/reference voice embedding to .npy");
+    println!("  --export-voice-safetensors PATH  Export the selected/reference voice embedding to a safetensors file");
     println!("  -h, --help                 Show this help message");
     println!("\nThe model directory should contain:");
     println!("  - model.safetensors");

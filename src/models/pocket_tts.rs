@@ -13,7 +13,7 @@ use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 
 use super::flowlm::{FlowLM, FlowLMConfig, LatentStreamControl};
-use super::mimi::{MimiConfig, MimiDecoder};
+use super::mimi::{MimiConfig, MimiDecoder, MimiEncoder};
 use crate::config::TTSConfig;
 use crate::error::PocketTTSError;
 use crate::modules::embeddings::{VoiceBank, VoiceEmbedding};
@@ -23,6 +23,7 @@ use crate::tokenizer::PocketTokenizer;
 pub struct PocketTTSModel {
     flowlm: FlowLM,
     mimi: MimiDecoder,
+    mimi_encoder: MimiEncoder,
     tokenizer: PocketTokenizer,
     voice_bank: VoiceBank,
     device: Device,
@@ -32,6 +33,7 @@ pub struct PocketTTSModel {
     /// When set, these are used instead of random noise during FlowNet generation.
     /// Each tensor corresponds to one autoregressive step.
     noise_tensors: Option<Vec<Tensor>>,
+    speaker_proj: Option<Tensor>,
 }
 
 impl PocketTTSModel {
@@ -52,38 +54,50 @@ impl PocketTTSModel {
         let tokenizer_path = model_dir.join("tokenizer.model");
         let tokenizer = PocketTokenizer::from_file(&tokenizer_path)?;
 
-        // Load voice embeddings
-        let voices_dir = model_dir.join("voices");
-        let voice_bank = VoiceBank::load_from_dir(&voices_dir, device)
-            .map_err(|e| PocketTTSError::ModelLoadFailed(format!("Failed to load voices: {}", e)))?;
-
         // Initialize model components
         let flowlm_config = FlowLMConfig::default();
         let flowlm = FlowLM::new(flowlm_config.clone(), vb.pp("flow_lm"), device)
             .map_err(|e| PocketTTSError::ModelLoadFailed(format!("FlowLM: {}", e)))?;
 
+        let speaker_proj = vb
+            .pp("flow_lm")
+            .get((flowlm_config.hidden_size, 512), "speaker_proj_weight")
+            .ok();
+
+        // Load voice embeddings
+        let voices_dir = model_dir.join("voices");
+        let voice_bank = VoiceBank::load_from_dir(&voices_dir, device, speaker_proj.as_ref())
+            .map_err(|e| PocketTTSError::ModelLoadFailed(format!("Failed to load voices: {}", e)))?;
+
         let mimi_config = MimiConfig {
             latent_dim: flowlm_config.latent_dim,
             ..MimiConfig::default()
         };
-        let mimi = MimiDecoder::new(mimi_config, vb.pp("mimi"))
+        let mimi = MimiDecoder::new(mimi_config.clone(), vb.pp("mimi"))
             .map_err(|e| PocketTTSError::ModelLoadFailed(format!("Mimi: {}", e)))?;
+        let mimi_encoder = MimiEncoder::new(mimi_config, vb.pp("mimi"))
+            .map_err(|e| PocketTTSError::ModelLoadFailed(format!("MimiEncoder: {}", e)))?;
 
         Ok(Self {
             flowlm,
             mimi,
+            mimi_encoder,
             tokenizer,
             voice_bank,
             device: device.clone(),
             config: TTSConfig::default(),
             custom_voice: None,
             noise_tensors: None,
+            speaker_proj,
         })
     }
 
     /// Configure synthesis parameters
     pub fn configure(&mut self, config: TTSConfig) -> std::result::Result<(), PocketTTSError> {
         config.validate().map_err(PocketTTSError::InvalidConfig)?;
+        if self.custom_voice.is_none() && (config.voice_index as usize) >= self.voice_bank.len() {
+            return Err(PocketTTSError::InvalidVoice(config.voice_index));
+        }
         self.config = config;
         Ok(())
     }
@@ -91,6 +105,19 @@ impl PocketTTSModel {
     /// Set custom voice from reference audio embedding
     pub fn set_custom_voice(&mut self, embedding: VoiceEmbedding) {
         self.custom_voice = Some(embedding);
+    }
+
+    /// Load a voice embedding directly from a safetensors embedding file without mutating model state.
+    pub fn voice_embedding_from_file(&self, path: &Path) -> std::result::Result<VoiceEmbedding, PocketTTSError> {
+        VoiceEmbedding::from_file_with_projection(path, &self.device, self.speaker_proj.as_ref())
+            .map_err(|error| PocketTTSError::InferenceFailed(format!("Voice embedding: {}", error)))
+    }
+
+    /// Load a custom voice directly from a safetensors embedding file.
+    pub fn set_custom_voice_from_file(&mut self, path: &Path) -> std::result::Result<(), PocketTTSError> {
+        let embedding = self.voice_embedding_from_file(path)?;
+        self.custom_voice = Some(embedding);
+        Ok(())
     }
 
     /// Clear custom voice (use built-in)
@@ -232,6 +259,57 @@ impl PocketTTSModel {
         Ok(dims)
     }
 
+    /// Set custom voice from reference audio samples
+    pub fn set_reference_audio(&mut self, samples: &[f32]) -> std::result::Result<(), PocketTTSError> {
+        let voice = self.reference_voice_embedding(samples)?;
+        self.set_custom_voice(voice);
+        Ok(())
+    }
+
+    /// Build a voice embedding from reference audio samples without mutating model state.
+    pub fn reference_voice_embedding(&self, samples: &[f32]) -> std::result::Result<VoiceEmbedding, PocketTTSError> {
+        if samples.is_empty() {
+            return Err(PocketTTSError::InferenceFailed("Reference audio is empty".into()));
+        }
+
+        let speaker_proj = self
+            .speaker_proj
+            .as_ref()
+            .ok_or_else(|| PocketTTSError::InferenceFailed("Speaker projection weight not available".into()))?;
+
+        let audio = Tensor::from_vec(samples.to_vec(), (1, 1, samples.len()), &self.device)
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+
+        let encoded = self
+            .mimi_encoder
+            .encode_to_latent(&audio)
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+
+        let latents = encoded
+            .transpose(1, 2)
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+
+        let proj_t = speaker_proj
+            .transpose(0, 1)
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+
+        let seq_len = latents.dim(1).map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+        let latents_2d = latents
+            .reshape((seq_len, 512))
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+        let projected = latents_2d
+            .matmul(&proj_t)
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+        let conditioning = projected
+            .reshape((1, seq_len, 1024))
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+        let conditioning = conditioning
+            .squeeze(0)
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+
+        VoiceEmbedding::from_tensor(conditioning).map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))
+    }
+
     /// Synthesize text to audio (SYNC MODE)
     ///
     /// **NOTE: Not for current on-device use.** Latency is king for on-device TTS.
@@ -273,12 +351,10 @@ impl PocketTTSModel {
         // Reset caches for new sequence
         self.flowlm.reset_cache();
 
-        // Generate latents with FlowLM + FlowNet
-        // Reference implementation uses lsd_decode_steps = 1 (consistency model)
-        // Single step is sufficient as the model is trained with consistency distillation
-        let num_flow_steps = 1;
+        // Generate latents with the configured consistency-step budget.
+        let num_flow_steps = self.config.consistency_steps.max(1) as usize;
         eprintln!(
-            "[PocketTTS] generating latents with {} flow step (consistency model)",
+            "[PocketTTS] generating latents with {} flow steps",
             num_flow_steps
         );
         let seed = if self.config.use_fixed_seed {
@@ -624,7 +700,7 @@ impl PocketTTSModel {
         self.flowlm.reset_cache();
 
         // Generate latents with FlowLM + FlowNet
-        let num_flow_steps = 1;
+        let num_flow_steps = self.config.consistency_steps.max(1) as usize;
         let seed = if self.config.use_fixed_seed {
             Some(self.config.seed as u64)
         } else {
@@ -693,7 +769,7 @@ impl PocketTTSModel {
 
         self.flowlm.reset_cache();
 
-        let num_flow_steps = 1;
+        let num_flow_steps = self.config.consistency_steps.max(1) as usize;
         let seed = if self.config.use_fixed_seed {
             Some(self.config.seed as u64)
         } else {

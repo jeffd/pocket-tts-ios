@@ -11,7 +11,6 @@ import Foundation
 // MARK: - Swift Wrapper
 
 /// Swift-native wrapper for Pocket TTS with async/await support
-@available(iOS 17.0, *)
 public actor PocketTTSSwift {
 
     // MARK: - Types
@@ -34,14 +33,18 @@ public actor PocketTTSSwift {
     /// Voice information
     public struct Voice: Sendable, Identifiable {
         public let id: UInt32
+        public let slug: String
         public let name: String
         public let gender: String
+        public let style: String
         public let description: String
 
-        public init(index: UInt32, name: String, gender: String, description: String) {
+        public init(index: UInt32, slug: String, name: String, gender: String, style: String, description: String) {
             self.id = index
+            self.slug = slug
             self.name = name
             self.gender = gender
+            self.style = style
             self.description = description
         }
     }
@@ -132,8 +135,10 @@ public actor PocketTTSSwift {
         availableVoices().map { info in
             Voice(
                 index: info.index,
+                slug: info.slug,
                 name: info.name,
                 gender: info.gender,
+                style: info.style,
                 description: info.description
             )
         }
@@ -219,7 +224,6 @@ public actor PocketTTSSwift {
 
 // MARK: - Streaming Handler
 
-@available(iOS 17.0, *)
 private class StreamingHandler: TtsEventHandler {
     private let continuation: AsyncThrowingStream<PocketTTSSwift.AudioChunk, Error>.Continuation
 
@@ -250,7 +254,6 @@ private class StreamingHandler: TtsEventHandler {
 
 // MARK: - Errors
 
-@available(iOS 17.0, *)
 public enum PocketTTSSwiftError: Error, LocalizedError {
     case modelNotLoaded
     case synthesisError(String)

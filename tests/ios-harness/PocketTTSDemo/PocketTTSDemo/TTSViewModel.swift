@@ -454,6 +454,10 @@ enum TTSVoice: Int, CaseIterable, Identifiable {
     case cosette = 5
     case eponine = 6
     case azelma = 7
+    case billBoerst = 8
+    case caroDavy = 9
+    case peterYearsley = 10
+    case stuartBell = 11
 
     var id: Int { rawValue }
 
@@ -467,6 +471,10 @@ enum TTSVoice: Int, CaseIterable, Identifiable {
         case .cosette: return "Cosette"
         case .eponine: return "Eponine"
         case .azelma: return "Azelma"
+        case .billBoerst: return "Bill Boerst"
+        case .caroDavy: return "Caro Davy"
+        case .peterYearsley: return "Peter Yearsley"
+        case .stuartBell: return "Stuart Bell"
         }
     }
 }

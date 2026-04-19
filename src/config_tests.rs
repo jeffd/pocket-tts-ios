@@ -25,7 +25,7 @@ mod tests {
     #[test]
     fn test_high_quality_config() {
         let config = TTSConfig::high_quality();
-        assert_eq!(config.consistency_steps, 4);
+        assert_eq!(config.consistency_steps, 5);
         assert!((config.temperature - 0.5).abs() < 0.001);
     }
 
@@ -38,7 +38,7 @@ mod tests {
     #[test]
     fn test_config_validation_invalid_voice() {
         let config = TTSConfig {
-            voice_index: 8, // Invalid: must be 0-7
+            voice_index: 12, // Invalid: must be 0-11
             ..Default::default()
         };
         assert!(config.validate().is_err());
@@ -105,7 +105,7 @@ mod tests {
     #[test]
     fn test_config_validation_invalid_consistency_steps_high() {
         let config = TTSConfig {
-            consistency_steps: 5, // Invalid: must be 1-4
+            consistency_steps: 6, // Invalid: must be 1-5
             ..Default::default()
         };
         assert!(config.validate().is_err());
@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn test_config_validation_invalid_consistency_steps_zero() {
         let config = TTSConfig {
-            consistency_steps: 0, // Invalid: must be 1-4
+            consistency_steps: 0, // Invalid: must be 1-5
             ..Default::default()
         };
         assert!(config.validate().is_err());
@@ -137,11 +137,11 @@ mod tests {
 
         // Test maximum valid values
         let max_config = TTSConfig {
-            voice_index: 7,
+            voice_index: 11,
             temperature: 1.0,
             top_p: 1.0,
             speed: 2.0,
-            consistency_steps: 4,
+            consistency_steps: 5,
             use_fixed_seed: true,
             seed: u32::MAX,
         };
@@ -152,13 +152,17 @@ mod tests {
     fn test_voice_info_creation() {
         let voice = PocketVoiceInfo {
             index: 0,
+            slug: "alba".to_string(),
             name: "Alba".to_string(),
-            gender: "female".to_string(),
-            description: "Clear, neutral female voice".to_string(),
+            gender: "male".to_string(),
+            style: "reading".to_string(),
+            description: "Clear male reading voice".to_string(),
         };
         assert_eq!(voice.index, 0);
+        assert_eq!(voice.slug, "alba");
         assert_eq!(voice.name, "Alba");
-        assert_eq!(voice.gender, "female");
+        assert_eq!(voice.gender, "male");
+        assert_eq!(voice.style, "reading");
     }
 
     #[test]

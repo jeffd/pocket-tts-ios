@@ -6,7 +6,7 @@
 //! https://github.com/babybirdprd/pocket-tts
 //! Licensed under MIT
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sentencepiece::SentencePieceProcessor;
 
@@ -86,14 +86,62 @@ impl PocketTokenizer {
     }
 }
 
+/// Public tokenizer wrapper exposed over UniFFI for lightweight token counting.
+pub struct PocketTTSTokenizer {
+    tokenizer: PocketTokenizer,
+}
+
+impl PocketTTSTokenizer {
+    pub fn new(model_path: String) -> Result<Self, PocketTTSError> {
+        let tokenizer_path = PathBuf::from(model_path).join("tokenizer.model");
+        let tokenizer = PocketTokenizer::from_file(tokenizer_path)?;
+        Ok(Self { tokenizer })
+    }
+
+    pub fn count_tokens(&self, text: String) -> Result<u32, PocketTTSError> {
+        Ok(self.tokenizer.encode(&text)?.len() as u32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn bundled_tokenizer_model() -> Option<PathBuf> {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        [
+            manifest_dir.join("../reprise/Models/tokenizer.model"),
+            manifest_dir.join("../reprise/artifacts/pocket-tts-reading-voice-derivation/prepared-model/tokenizer.model"),
+        ]
+        .into_iter()
+        .find(|path| path.exists())
+    }
 
     #[test]
     fn test_tokenizer_creation() {
         // This test would require a .model file
         // Just verify the type compiles
         let _: fn() -> Option<PocketTokenizer> = || None;
+    }
+
+    #[test]
+    fn test_public_token_counter_loads_bundled_sentencepiece_model() {
+        let Some(tokenizer_path) = bundled_tokenizer_model() else {
+            eprintln!("Skipping tokenizer model load test: bundled tokenizer.model not found.");
+            return;
+        };
+
+        let model_dir = tokenizer_path.parent().unwrap().to_string_lossy().to_string();
+        let tokenizer = PocketTTSTokenizer::new(model_dir).expect("load bundled tokenizer");
+        let short_count = tokenizer
+            .count_tokens("Hello world.".to_string())
+            .expect("count short text");
+        let long_count = tokenizer
+            .count_tokens("Hello world. This is a longer PocketTTS chunking sample.".to_string())
+            .expect("count longer text");
+
+        assert!(short_count > 0);
+        assert!(long_count > short_count);
     }
 }

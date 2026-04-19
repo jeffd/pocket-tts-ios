@@ -7,6 +7,8 @@
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Embedding, Module, VarBuilder};
 
+use crate::voices::VOICE_CATALOG;
+
 /// Text token embeddings
 #[derive(Debug)]
 pub struct TextEmbedding {
@@ -56,8 +58,23 @@ impl VoiceEmbedding {
         Self::from_bytes(&data, device)
     }
 
+    /// Load voice embedding from safetensors file with optional speaker projection
+    pub fn from_file_with_projection(
+        path: &std::path::Path,
+        device: &Device,
+        speaker_proj: Option<&Tensor>,
+    ) -> Result<Self> {
+        let data = std::fs::read(path)?;
+        Self::from_bytes_with_projection(&data, device, speaker_proj)
+    }
+
     /// Load voice embedding from bytes
     pub fn from_bytes(data: &[u8], device: &Device) -> Result<Self> {
+        Self::from_bytes_with_projection(data, device, None)
+    }
+
+    /// Load voice embedding from bytes with optional speaker projection
+    pub fn from_bytes_with_projection(data: &[u8], device: &Device, speaker_proj: Option<&Tensor>) -> Result<Self> {
         let tensors = safetensors::SafeTensors::deserialize(data)?;
 
         // Find the embedding tensor (Kyutai uses "audio_prompt")
@@ -65,22 +82,55 @@ impl VoiceEmbedding {
             .tensor("audio_prompt")
             .or_else(|_| tensors.tensor("embedding"))
             .or_else(|_| tensors.tensor("voice"))
-            .or_else(|_| tensors.tensor("speaker"))
+            .or_else(|_| tensors.tensor("speaker"));
+
+        if let Ok(embedding_data) = embedding_data {
+            let shape = embedding_data.shape();
+            // Kyutai voice embeddings are [1, seq_len, dim] where dim is typically 1024
+            let voice_dim = shape.last().copied().unwrap_or(1024);
+
+            let candle_dtype = convert_safetensors_dtype(embedding_data.dtype())?;
+            let embedding = Tensor::from_raw_buffer(embedding_data.data(), candle_dtype, shape, device)?;
+
+            // Squeeze out batch dimension if present: [1, seq, dim] -> [seq, dim]
+            let embedding = if shape.len() == 3 && shape[0] == 1 {
+                embedding.squeeze(0)?
+            } else {
+                embedding
+            };
+
+            return Ok(Self { embedding, voice_dim });
+        }
+
+        // Fallback for speaker_wavs (Mimi latents) with speaker projection
+        let speaker_wavs = tensors
+            .tensor("speaker_wavs")
             .map_err(|e| candle_core::Error::Msg(format!("Voice embedding not found: {}", e)))?;
+        let speaker_proj = speaker_proj
+            .ok_or_else(|| candle_core::Error::Msg("Speaker projection weight not available".to_string()))?;
 
-        let shape = embedding_data.shape();
-        // Kyutai voice embeddings are [1, seq_len, dim] where dim is typically 1024
-        let voice_dim = shape.last().copied().unwrap_or(1024);
+        let shape = speaker_wavs.shape();
+        let candle_dtype = convert_safetensors_dtype(speaker_wavs.dtype())?;
+        let mut embedding = Tensor::from_raw_buffer(speaker_wavs.data(), candle_dtype, shape, device)?;
 
-        let candle_dtype = convert_safetensors_dtype(embedding_data.dtype())?;
-        let embedding = Tensor::from_raw_buffer(embedding_data.data(), candle_dtype, shape, device)?;
+        // Expect [1, seq, 512] or [1, 512, seq]
+        if shape.len() == 3 && shape[0] == 1 {
+            embedding = embedding.squeeze(0)?;
+        }
 
-        // Squeeze out batch dimension if present: [1, seq, dim] -> [seq, dim]
-        let embedding = if shape.len() == 3 && shape[0] == 1 {
-            embedding.squeeze(0)?
-        } else {
-            embedding
-        };
+        let dims = embedding.dims();
+        if dims.len() != 2 {
+            return Err(candle_core::Error::Msg(format!("Unexpected speaker_wavs shape: {:?}", dims)));
+        }
+
+        if dims[0] == 512 && dims[1] != 512 {
+            embedding = embedding.transpose(0, 1)?;
+        }
+
+        // Project from 512 -> 1024 using flow_lm.speaker_proj_weight
+        let proj_t = speaker_proj.transpose(0, 1)?;
+        let embedding = embedding.matmul(&proj_t)?;
+        let voice_dim = embedding.dims().last().copied().unwrap_or(1024);
 
         Ok(Self { embedding, voice_dim })
     }
@@ -128,7 +178,7 @@ impl VoiceEmbedding {
     }
 }
 
-/// Voice embedding bank (all 8 built-in voices)
+/// Voice embedding bank (all built-in voices)
 #[derive(Debug)]
 pub struct VoiceBank {
     voices: Vec<VoiceEmbedding>,
@@ -138,27 +188,29 @@ pub struct VoiceBank {
 impl VoiceBank {
     pub fn new(voice_dim: usize) -> Self {
         Self {
-            voices: Vec::with_capacity(8),
+            voices: Vec::with_capacity(VOICE_CATALOG.len()),
             voice_dim,
         }
     }
 
     /// Load all voices from a directory
-    pub fn load_from_dir(dir: &std::path::Path, device: &Device) -> Result<Self> {
-        let voice_names = [
-            "alba", "marius", "javert", "jean", "fantine", "cosette", "eponine", "azelma",
-        ];
-
-        let mut voices = Vec::with_capacity(8);
+    pub fn load_from_dir(dir: &std::path::Path, device: &Device, speaker_proj: Option<&Tensor>) -> Result<Self> {
+        let mut voices = Vec::with_capacity(VOICE_CATALOG.len());
         let mut voice_dim = 512; // Default
 
-        for name in &voice_names {
-            let path = dir.join(format!("{}.safetensors", name));
-            if path.exists() {
-                let voice = VoiceEmbedding::from_file(&path, device)?;
-                voice_dim = voice.voice_dim();
-                voices.push(voice);
+        for spec in VOICE_CATALOG {
+            let path = dir.join(spec.bundled_filename);
+            if !path.exists() {
+                return Err(candle_core::Error::Msg(format!(
+                    "Missing bundled voice file for {}: {}",
+                    spec.slug,
+                    path.display()
+                )));
             }
+
+            let voice = VoiceEmbedding::from_file_with_projection(&path, device, speaker_proj)?;
+            voice_dim = voice.voice_dim();
+            voices.push(voice);
         }
 
         Ok(Self { voices, voice_dim })

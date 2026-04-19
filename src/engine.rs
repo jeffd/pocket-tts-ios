@@ -194,18 +194,21 @@ impl PocketTTSEngine {
         let samples = audio::bytes_to_samples(&audio_data);
 
         // Resample to 24kHz if needed
-        let _samples = if sample_rate != 24000 {
+        let samples = if sample_rate != 24000 {
             audio::resample(&samples, sample_rate, 24000)?
         } else {
             samples
         };
 
-        // Extract voice embedding from reference audio
-        // Note: This would require a voice encoder model, which is a separate component
-        // For now, we'll return an error indicating this feature needs the encoder
-        Err(PocketTTSError::InferenceFailed(
-            "Voice cloning requires the voice encoder model (not yet implemented)".into(),
-        ))
+        let mut model_guard = self
+            .model
+            .lock()
+            .map_err(|_| PocketTTSError::InferenceFailed("Lock error".into()))?;
+
+        let model = model_guard.as_mut().ok_or(PocketTTSError::ModelNotLoaded)?;
+        model.set_reference_audio(&samples)?;
+
+        Ok(())
     }
 
     /// Clear reference audio

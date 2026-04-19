@@ -12,8 +12,10 @@ namespace pocket_tts_ios {
 // Voice information
 dictionary PocketVoiceInfo {
     u32 index;
+    string slug;
     string name;
     string gender;
+    string style;
     string description;
 };
 
@@ -62,6 +64,15 @@ callback interface TTSEventHandler {
     void on_progress(f32 progress);
     void on_complete();
     void on_error(string message);
+};
+
+// Lightweight tokenizer helper for upstream-compatible chunking.
+interface PocketTTSTokenizer {
+    [Throws=PocketTTSError]
+    constructor(string model_path);
+
+    [Throws=PocketTTSError]
+    u32 count_tokens(string text);
 };
 
 // Main TTS engine interface

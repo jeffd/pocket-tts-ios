@@ -6,15 +6,17 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PocketVoiceInfo {
     pub index: u32,
+    pub slug: String,
     pub name: String,
     pub gender: String,
+    pub style: String,
     pub description: String,
 }
 
 /// TTS synthesis configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TTSConfig {
-    /// Voice index (0-7 for built-in voices)
+    /// Voice index into the built-in voice catalog
     pub voice_index: u32,
 
     /// Temperature for sampling (0.0-1.0)
@@ -27,7 +29,7 @@ pub struct TTSConfig {
     /// Speech speed multiplier (0.5-2.0)
     pub speed: f32,
 
-    /// Number of consistency steps (1-4)
+    /// Number of consistency steps (1-5)
     /// Higher = better quality, slower
     pub consistency_steps: u32,
 
@@ -64,7 +66,7 @@ impl TTSConfig {
     /// Create a high-quality configuration
     pub fn high_quality() -> Self {
         Self {
-            consistency_steps: 4,
+            consistency_steps: 5,
             temperature: 0.5,
             ..Default::default()
         }
@@ -72,8 +74,12 @@ impl TTSConfig {
 
     /// Validate configuration values
     pub fn validate(&self) -> Result<(), String> {
-        if self.voice_index > 7 {
-            return Err(format!("Voice index must be 0-7, got {}", self.voice_index));
+        if self.voice_index as usize >= crate::voices::VOICE_CATALOG.len() {
+            return Err(format!(
+                "Voice index must be 0-{}, got {}",
+                crate::voices::max_voice_index(),
+                self.voice_index
+            ));
         }
         if self.temperature < 0.0 || self.temperature > 1.0 {
             return Err(format!("Temperature must be 0.0-1.0, got {}", self.temperature));
@@ -84,8 +90,8 @@ impl TTSConfig {
         if self.speed < 0.5 || self.speed > 2.0 {
             return Err(format!("Speed must be 0.5-2.0, got {}", self.speed));
         }
-        if self.consistency_steps < 1 || self.consistency_steps > 4 {
-            return Err(format!("Consistency steps must be 1-4, got {}", self.consistency_steps));
+        if self.consistency_steps < 1 || self.consistency_steps > 5 {
+            return Err(format!("Consistency steps must be 1-5, got {}", self.consistency_steps));
         }
         Ok(())
     }
