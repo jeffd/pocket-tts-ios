@@ -1,14 +1,14 @@
 # Pocket TTS iOS
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Platform: iOS](https://img.shields.io/badge/Platform-iOS%2017%2B-blue?logo=apple)](https://developer.apple.com/ios/)
+[![Platform: Apple](https://img.shields.io/badge/Platform-iOS%2017%2B%20%7C%20macOS-blue?logo=apple)](https://developer.apple.com/ios/)
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![Backers](https://opencollective.com/unamentis/backers/badge.svg)](https://opencollective.com/unamentis)
 [![Rust CI](https://github.com/UnaMentis/pocket-tts-ios/actions/workflows/rust.yml/badge.svg)](https://github.com/UnaMentis/pocket-tts-ios/actions/workflows/rust.yml)
 [![iOS Build](https://github.com/UnaMentis/pocket-tts-ios/actions/workflows/ios.yml/badge.svg)](https://github.com/UnaMentis/pocket-tts-ios/actions/workflows/ios.yml)
 [![Security](https://github.com/UnaMentis/pocket-tts-ios/actions/workflows/security.yml/badge.svg)](https://github.com/UnaMentis/pocket-tts-ios/actions/workflows/security.yml)
 
-Native iOS implementation of Kyutai Pocket TTS using Rust/Candle.
+Native Apple implementation of Kyutai Pocket TTS using Rust/Candle (iOS + macOS).
 
 ## Overview
 
@@ -78,6 +78,16 @@ See [tests/ios-harness/README.md](tests/ios-harness/README.md) for setup instruc
 This creates:
 - `target/xcframework/PocketTTS.xcframework` - Static library
 - `target/xcframework/pocket_tts_ios.swift` - Swift bindings
+
+### Build macOS XCFramework (non-Catalyst)
+
+```bash
+./scripts/build-macos.sh
+```
+
+This creates:
+- `target/xcframework-macos/PocketTTS.xcframework` - macOS static library (arm64 + x86_64)
+- `target/xcframework-macos/pocket_tts_ios.swift` - Swift bindings
 
 ### Integration with Xcode
 

@@ -1,10 +1,10 @@
 # Pocket TTS iOS Integration Guide
 
-This guide explains how to integrate Pocket TTS into your iOS application.
+This guide explains how to integrate Pocket TTS into your iOS or macOS application.
 
 ## Requirements
 
-- iOS 17.0+
+- iOS 17.0+ or macOS
 - Xcode 15+
 - ~250MB for model files
 
@@ -17,6 +17,18 @@ This guide explains how to integrate Pocket TTS into your iOS application.
 3. Drag `PocketTTS.xcframework` into your Xcode project
 4. When prompted, select "Copy items if needed" and add to your target
 5. Add Swift files from `Sources/` directory to your project
+
+### Building Locally (macOS)
+
+To build a macOS XCFramework (non-Catalyst):
+
+```bash
+./scripts/build-macos.sh
+```
+
+This creates:
+- `target/xcframework-macos/PocketTTS.xcframework`
+- `target/xcframework-macos/pocket_tts_ios.swift`
 
 ### Framework Search Paths
 
