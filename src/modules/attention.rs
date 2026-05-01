@@ -160,6 +160,11 @@ impl KVCache {
         Ok((k_out, v_out))
     }
 
+    pub fn set(&mut self, k: Tensor, v: Tensor) {
+        self.k_cache = Some(k);
+        self.v_cache = Some(v);
+    }
+
     pub fn clear(&mut self) {
         self.k_cache = None;
         self.v_cache = None;

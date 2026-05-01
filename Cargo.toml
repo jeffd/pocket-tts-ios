@@ -33,6 +33,7 @@ rubato = "0.15"
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml = "0.9"
 
 # FFI bindings
 uniffi = { version = "0.28", features = ["cli"] }
@@ -48,6 +49,7 @@ anyhow = "1.0"
 # Logging
 log = "0.4"
 env_logger = "0.11"
+libc = "0.2"
 
 # Timestamps for benchmarks
 chrono = "0.4"

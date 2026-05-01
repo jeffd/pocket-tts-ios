@@ -85,6 +85,10 @@ pub struct FlowLMConfig {
     pub rope_base: f32,
     pub rms_norm_eps: f64,
     pub latent_dim: usize,
+    pub flow_dim: usize,
+    pub flow_depth: usize,
+    pub insert_bos_before_voice: bool,
+    pub model_recommended_frames_after_eos: Option<usize>,
 }
 
 impl Default for FlowLMConfig {
@@ -99,6 +103,10 @@ impl Default for FlowLMConfig {
             rope_base: 10000.0,
             rms_norm_eps: 1e-5, // Match Python nn.LayerNorm default
             latent_dim: 32,
+            flow_dim: 512,
+            flow_depth: 6,
+            insert_bos_before_voice: false,
+            model_recommended_frames_after_eos: None,
         }
     }
 }
@@ -212,6 +220,7 @@ pub struct FlowLM {
     emb_mean: Tensor,
     emb_std: Tensor,
     bos_emb: Tensor,
+    bos_before_voice: Option<Tensor>,
 }
 
 impl FlowLM {
@@ -234,10 +243,10 @@ impl FlowLM {
 
         // FlowNet for latent generation via flow matching
         let flownet_config = FlowNetConfig {
-            hidden_dim: 512,
+            hidden_dim: config.flow_dim,
             cond_dim: config.hidden_size,
             latent_dim: config.latent_dim,
-            num_res_blocks: 6,
+            num_res_blocks: config.flow_depth,
             time_embed_dim: 256,
         };
         let flow_net = FlowNet::new(flownet_config, vb.pp("flow_net"))?;
@@ -259,6 +268,11 @@ impl FlowLM {
         let emb_mean = vb.get((config.latent_dim,), "emb_mean")?;
         let emb_std = vb.get((config.latent_dim,), "emb_std")?;
         let bos_emb = vb.get((config.latent_dim,), "bos_emb")?;
+        let bos_before_voice = if config.insert_bos_before_voice {
+            Some(vb.get((1, 1, config.hidden_size), "bos_before_voice")?)
+        } else {
+            None
+        };
 
         // Debug: print loaded weights for verification
         if let Ok(vals) = emb_mean.to_vec1::<f32>() {
@@ -287,7 +301,43 @@ impl FlowLM {
             emb_mean,
             emb_std,
             bos_emb,
+            bos_before_voice,
         })
+    }
+
+    fn prepend_voice_prompt(&self, voice_embedding: &VoiceEmbedding, batch_size: usize) -> Result<Tensor> {
+        let voice_emb = voice_embedding.embedding().unsqueeze(0)?;
+        let voice_emb = voice_emb.broadcast_as((batch_size, voice_emb.dim(1)?, voice_emb.dim(2)?))?;
+
+        if let Some(bos_before_voice) = &self.bos_before_voice {
+            let bos_before_voice = bos_before_voice.broadcast_as((batch_size, 1, self.config.hidden_size))?;
+            Tensor::cat(&[&bos_before_voice, &voice_emb], 1)
+        } else {
+            Ok(voice_emb)
+        }
+    }
+
+    fn load_cached_voice_state(&mut self, voice_embedding: &VoiceEmbedding) -> Result<bool> {
+        let Some(cached_kv) = voice_embedding.cached_kv() else {
+            return Ok(false);
+        };
+        if cached_kv.len() != self.kv_caches.len() {
+            return Err(candle_core::Error::Msg(format!(
+                "Cached voice state has {} layers, expected {}",
+                cached_kv.len(),
+                self.kv_caches.len()
+            )));
+        }
+        for (cache, (k, v)) in self.kv_caches.iter_mut().zip(cached_kv.iter()) {
+            cache.set(k.clone(), v.clone());
+        }
+        Ok(true)
+    }
+
+    fn frames_after_eos_for_tokens(&self, num_text_tokens: usize) -> usize {
+        self.config
+            .model_recommended_frames_after_eos
+            .unwrap_or_else(|| std::cmp::min(5, (num_text_tokens + 3) / 4))
     }
 
     /// Forward pass with optional voice conditioning
@@ -352,33 +402,37 @@ impl FlowLM {
         // This matches Python's get_state_for_audio_prompt() which runs voice through
         // transformer BEFORE text to populate KV cache with voice context
         if let Some(voice) = voice_embedding {
-            let voice_emb = voice.embedding().unsqueeze(0)?;
-            let voice_emb = voice_emb.broadcast_as((batch_size, voice_emb.dim(1)?, voice_emb.dim(2)?))?;
+            if self.load_cached_voice_state(voice)? {
+                eprintln!("[FlowLM] Loaded cached voice KV state, cache size: {}", self.cache_seq_len());
+            } else {
+                let voice_emb = self.prepend_voice_prompt(voice, batch_size)?;
 
-            eprintln!("[FlowLM] Phase 1: Processing voice embeddings");
-            eprintln!("[FlowLM] voice embedding shape: {:?}", voice_emb.dims());
+                eprintln!("[FlowLM] Phase 1: Processing voice embeddings");
+                eprintln!("[FlowLM] voice embedding shape: {:?}", voice_emb.dims());
 
-            // Diagnostic: Check voice embedding stats
-            let v_flat: Vec<f32> = voice_emb.flatten_all()?.to_vec1()?;
-            let v_mean = v_flat.iter().sum::<f32>() / v_flat.len() as f32;
-            let v_std = (v_flat.iter().map(|x| (x - v_mean).powi(2)).sum::<f32>() / v_flat.len() as f32).sqrt();
-            eprintln!("[FlowLM] voice emb: mean={:.6}, std={:.4}", v_mean, v_std);
+                // Diagnostic: Check voice embedding stats
+                let v_flat: Vec<f32> = voice_emb.flatten_all()?.to_vec1()?;
+                let v_mean = v_flat.iter().sum::<f32>() / v_flat.len() as f32;
+                let v_std = (v_flat.iter().map(|x| (x - v_mean).powi(2)).sum::<f32>() / v_flat.len() as f32).sqrt();
+                eprintln!("[FlowLM] voice emb: mean={:.6}, std={:.4}", v_mean, v_std);
 
-            // Run voice through transformer (populates KV cache positions 0-124)
-            let mut hidden = voice_emb;
-            for (i, layer) in self.layers.iter().enumerate() {
-                hidden = layer.forward(&hidden, &self.rotary, Some(&mut self.kv_caches[i]), None)?;
-                // Diagnostic: Check hidden stats after each layer
-                if i == 0 || i == 5 {
-                    let h_flat: Vec<f32> = hidden.flatten_all()?.to_vec1()?;
-                    let h_mean = h_flat.iter().sum::<f32>() / h_flat.len() as f32;
-                    let h_std = (h_flat.iter().map(|x| (x - h_mean).powi(2)).sum::<f32>() / h_flat.len() as f32).sqrt();
-                    eprintln!("[FlowLM] after layer {}: mean={:.6}, std={:.4}", i, h_mean, h_std);
+                // Run voice through transformer (populates KV cache positions 0-124)
+                let mut hidden = voice_emb;
+                for (i, layer) in self.layers.iter().enumerate() {
+                    hidden = layer.forward(&hidden, &self.rotary, Some(&mut self.kv_caches[i]), None)?;
+                    // Diagnostic: Check hidden stats after each layer
+                    if i == 0 || i == 5 {
+                        let h_flat: Vec<f32> = hidden.flatten_all()?.to_vec1()?;
+                        let h_mean = h_flat.iter().sum::<f32>() / h_flat.len() as f32;
+                        let h_std =
+                            (h_flat.iter().map(|x| (x - h_mean).powi(2)).sum::<f32>() / h_flat.len() as f32).sqrt();
+                        eprintln!("[FlowLM] after layer {}: mean={:.6}, std={:.4}", i, h_mean, h_std);
+                    }
                 }
-            }
-            let _ = self.final_norm.forward(&hidden)?;
+                let _ = self.final_norm.forward(&hidden)?;
 
-            eprintln!("[FlowLM] Voice processed, KV cache size: {}", self.cache_seq_len());
+                eprintln!("[FlowLM] Voice processed, KV cache size: {}", self.cache_seq_len());
+            }
         }
 
         // Phase 2: Process text embeddings (appends to KV cache)
@@ -440,7 +494,7 @@ impl FlowLM {
         let eos_threshold = -4.0; // Match Python DEFAULT_EOS_THRESHOLD
         let num_text_tokens = token_ids.dim(1)?;
         // Python: frames_after_eos = min(5, ceil(num_text_tokens / 4))
-        let frames_after_eos = std::cmp::min(5, (num_text_tokens + 3) / 4);
+        let frames_after_eos = self.frames_after_eos_for_tokens(num_text_tokens);
         // Remove debug min_gen_steps - allow natural EOS detection
         let min_gen_steps = 0; // Natural EOS detection
 
@@ -648,14 +702,15 @@ impl FlowLM {
 
         // Phase 1: Process voice embeddings FIRST (if provided)
         if let Some(voice) = voice_embedding {
-            let voice_emb = voice.embedding().unsqueeze(0)?;
-            let voice_emb = voice_emb.broadcast_as((batch_size, voice_emb.dim(1)?, voice_emb.dim(2)?))?;
+            if !self.load_cached_voice_state(voice)? {
+                let voice_emb = self.prepend_voice_prompt(voice, batch_size)?;
 
-            let mut hidden = voice_emb;
-            for (i, layer) in self.layers.iter().enumerate() {
-                hidden = layer.forward(&hidden, &self.rotary, Some(&mut self.kv_caches[i]), None)?;
+                let mut hidden = voice_emb;
+                for (i, layer) in self.layers.iter().enumerate() {
+                    hidden = layer.forward(&hidden, &self.rotary, Some(&mut self.kv_caches[i]), None)?;
+                }
+                let _ = self.final_norm.forward(&hidden)?;
             }
-            let _ = self.final_norm.forward(&hidden)?;
         }
 
         // Phase 2: Process text embeddings (appends to KV cache)
@@ -671,7 +726,7 @@ impl FlowLM {
 
         let eos_threshold = -4.0;
         let num_text_tokens = token_ids.dim(1)?;
-        let frames_after_eos = std::cmp::min(5, (num_text_tokens + 3) / 4);
+        let frames_after_eos = self.frames_after_eos_for_tokens(num_text_tokens);
         let min_gen_steps = 0; // Match batch generate_latents for consistent EOS detection
 
         let mut all_latents: Vec<Tensor> = Vec::new();
@@ -710,6 +765,14 @@ impl FlowLM {
                 self.flow_net
                     .generate(&cond, num_flow_steps, temperature, &self.device, step_seed, noise_override)?;
 
+            // Match the reference generation loop: the stop-step latent is generated
+            // only to decide termination, not emitted to the decoder.
+            if let Some(eos) = eos_step {
+                if step >= eos + frames_after_eos {
+                    break;
+                }
+            }
+
             // *** STREAMING CALLBACK: Yield latent immediately ***
             let control = callback(&next_normalized, step, is_eos);
 
@@ -719,13 +782,6 @@ impl FlowLM {
             // Check early termination from callback
             if control == LatentStreamControl::Stop {
                 break;
-            }
-
-            // Check EOS-based termination
-            if let Some(eos) = eos_step {
-                if step >= eos + frames_after_eos {
-                    break;
-                }
             }
 
             current_latent = next_normalized;

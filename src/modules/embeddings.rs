@@ -47,7 +47,8 @@ impl TextEmbedding {
 /// Voice embedding (speaker identity)
 #[derive(Debug, Clone)]
 pub struct VoiceEmbedding {
-    embedding: Tensor,
+    embedding: Option<Tensor>,
+    cached_kv: Option<Vec<(Tensor, Tensor)>>,
     voice_dim: usize,
 }
 
@@ -99,7 +100,19 @@ impl VoiceEmbedding {
                 embedding
             };
 
-            return Ok(Self { embedding, voice_dim });
+            return Ok(Self {
+                embedding: Some(embedding),
+                cached_kv: None,
+                voice_dim,
+            });
+        }
+
+        if let Some((cached_kv, voice_dim)) = Self::cached_transformer_state(&tensors, device)? {
+            return Ok(Self {
+                embedding: None,
+                cached_kv: Some(cached_kv),
+                voice_dim,
+            });
         }
 
         // Fallback for speaker_wavs (Mimi latents) with speaker projection
@@ -113,7 +126,7 @@ impl VoiceEmbedding {
         let candle_dtype = convert_safetensors_dtype(speaker_wavs.dtype())?;
         let mut embedding = Tensor::from_raw_buffer(speaker_wavs.data(), candle_dtype, shape, device)?;
 
-        // Expect [1, seq, 512] or [1, 512, seq]
+        // Expect [1, seq, input_dim] or [1, input_dim, seq]
         if shape.len() == 3 && shape[0] == 1 {
             embedding = embedding.squeeze(0)?;
         }
@@ -123,16 +136,71 @@ impl VoiceEmbedding {
             return Err(candle_core::Error::Msg(format!("Unexpected speaker_wavs shape: {:?}", dims)));
         }
 
-        if dims[0] == 512 && dims[1] != 512 {
+        let proj_dims = speaker_proj.dims();
+        if proj_dims.len() != 2 {
+            return Err(candle_core::Error::Msg(format!(
+                "Unexpected speaker projection shape: {:?}",
+                proj_dims
+            )));
+        }
+        let input_dim = proj_dims[1];
+
+        if dims[0] == input_dim && dims[1] != input_dim {
             embedding = embedding.transpose(0, 1)?;
         }
+        if embedding.dims().get(1).copied() != Some(input_dim) {
+            return Err(candle_core::Error::Msg(format!(
+                "speaker_wavs shape {:?} does not match speaker projection input {}",
+                embedding.dims(),
+                input_dim
+            )));
+        }
 
-        // Project from 512 -> 1024 using flow_lm.speaker_proj_weight
         let proj_t = speaker_proj.transpose(0, 1)?;
         let embedding = embedding.matmul(&proj_t)?;
         let voice_dim = embedding.dims().last().copied().unwrap_or(1024);
 
-        Ok(Self { embedding, voice_dim })
+        Ok(Self {
+            embedding: Some(embedding),
+            cached_kv: None,
+            voice_dim,
+        })
+    }
+
+    fn cached_transformer_state(
+        tensors: &safetensors::SafeTensors,
+        device: &Device,
+    ) -> Result<Option<(Vec<(Tensor, Tensor)>, usize)>> {
+        let mut cached_kv = Vec::new();
+        let mut layer = 0;
+        let mut voice_dim = 0;
+
+        loop {
+            let key = format!("transformer.layers.{layer}.self_attn/cache");
+            let cache_data = match tensors.tensor(&key) {
+                Ok(cache_data) => cache_data,
+                Err(_) if layer == 0 => return Ok(None),
+                Err(_) => break,
+            };
+
+            let shape = cache_data.shape();
+            if shape.len() != 5 || shape[0] != 2 {
+                return Err(candle_core::Error::Msg(format!(
+                    "Unexpected cached voice state shape for {key}: {:?}",
+                    shape
+                )));
+            }
+            voice_dim = shape[3] * shape[4];
+
+            let candle_dtype = convert_safetensors_dtype(cache_data.dtype())?;
+            let cache = Tensor::from_raw_buffer(cache_data.data(), candle_dtype, shape, device)?;
+            let k = cache.narrow(0, 0, 1)?.squeeze(0)?.transpose(1, 2)?;
+            let v = cache.narrow(0, 1, 1)?.squeeze(0)?.transpose(1, 2)?;
+            cached_kv.push((k, v));
+            layer += 1;
+        }
+
+        Ok(Some((cached_kv, voice_dim)))
     }
 
     /// Create voice embedding from raw tensor
@@ -145,12 +213,23 @@ impl VoiceEmbedding {
         } else {
             embedding
         };
-        Ok(Self { embedding, voice_dim })
+        Ok(Self {
+            embedding: Some(embedding),
+            cached_kv: None,
+            voice_dim,
+        })
     }
 
     /// Get the embedding tensor
     pub fn embedding(&self) -> &Tensor {
-        &self.embedding
+        self.embedding
+            .as_ref()
+            .expect("cached voice state does not contain a prompt embedding")
+    }
+
+    /// Get cached transformer KV state for v2 voice exports.
+    pub fn cached_kv(&self) -> Option<&[(Tensor, Tensor)]> {
+        self.cached_kv.as_deref()
     }
 
     /// Get voice dimension
@@ -162,8 +241,12 @@ impl VoiceEmbedding {
     /// The voice embedding is [prompt_seq, dim], we mean-pool it and expand to [batch, text_seq, dim]
     /// This allows the voice embedding to condition all positions in the text sequence
     pub fn expand_to_seq(&self, batch_size: usize, seq_len: usize) -> Result<Tensor> {
+        let embedding = self
+            .embedding
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("Cached voice state cannot expand as prompt embedding".into()))?;
         // Mean-pool across the prompt sequence dimension: [prompt_seq, dim] -> [dim]
-        let pooled = self.embedding.mean(0)?;
+        let pooled = embedding.mean(0)?;
 
         // Add batch and sequence dimensions: [dim] -> [1, 1, dim]
         let expanded = pooled.unsqueeze(0)?.unsqueeze(0)?;
@@ -174,7 +257,10 @@ impl VoiceEmbedding {
 
     /// Get the prompt sequence length (number of audio prompt frames)
     pub fn prompt_seq_len(&self) -> Result<usize> {
-        self.embedding.dim(0)
+        self.embedding
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("Cached voice state does not have prompt length".into()))?
+            .dim(0)
     }
 }
 

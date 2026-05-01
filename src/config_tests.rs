@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::config::{ModelManifest, PocketVoiceInfo, TTSConfig};
+    use crate::config::{available_variant_infos, ModelManifest, PocketTTSPackConfig, PocketVoiceInfo, TTSConfig};
 
     #[test]
     fn test_default_config() {
@@ -38,7 +38,7 @@ mod tests {
     #[test]
     fn test_config_validation_invalid_voice() {
         let config = TTSConfig {
-            voice_index: 12, // Invalid: must be 0-11
+            voice_index: 21, // Invalid: must be 0-20
             ..Default::default()
         };
         assert!(config.validate().is_err());
@@ -137,7 +137,7 @@ mod tests {
 
         // Test maximum valid values
         let max_config = TTSConfig {
-            voice_index: 11,
+            voice_index: 20,
             temperature: 1.0,
             top_p: 1.0,
             speed: 2.0,
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn test_model_manifest_default() {
         let manifest = ModelManifest::default();
-        assert_eq!(manifest.version, "1.0.2");
+        assert_eq!(manifest.version, "2.0.0");
         assert_eq!(manifest.model_id, "kyutai/pocket-tts");
         assert_eq!(manifest.license, "CC-BY-4.0");
         assert_eq!(manifest.parameters, 117_856_642);
@@ -177,6 +177,90 @@ mod tests {
         assert_eq!(manifest.hidden_size, 1024);
         assert_eq!(manifest.num_layers, 6);
         assert_eq!(manifest.num_heads, 16);
-        assert_eq!(manifest.vocab_size, 32000);
+        assert_eq!(manifest.vocab_size, 4001);
+    }
+
+    #[test]
+    fn test_available_variants_include_stable_and_preview_packs() {
+        let variants = available_variant_infos();
+        assert_eq!(variants.len(), 12);
+        assert!(variants.iter().any(|variant| variant.slug == "english" && !variant.is_preview));
+        assert!(variants
+            .iter()
+            .any(|variant| variant.slug == "german_24l" && variant.is_preview));
+    }
+
+    #[test]
+    fn test_legacy_pack_defaults_match_expected_runtime_shape() {
+        let config = PocketTTSPackConfig::legacy_default();
+        assert_eq!(config.flow_lm.transformer.num_layers, 6);
+        assert_eq!(config.flow_lm.lookup_table.n_bins, 4000);
+        assert_eq!(config.mimi.quantizer.dimension, 32);
+        assert_eq!(config.mimi.inner_dim, None);
+        assert_eq!(config.mimi.outer_dim, Some(512));
+    }
+
+    #[test]
+    fn test_pack_config_parses_upstream_yaml_shape() {
+        let yaml = r#"
+weights_path: hf://kyutai/pocket-tts/languages/german/model.safetensors@main
+weights_path_without_voice_cloning: hf://kyutai/pocket-tts-without-voice-cloning/languages/german/model.safetensors@main
+pad_with_spaces_for_short_inputs: true
+remove_semicolons: true
+model_recommended_frames_after_eos: 4
+flow_lm:
+  insert_bos_before_voice: true
+  dtype: float32
+  flow:
+    depth: 6
+    dim: 512
+  transformer:
+    d_model: 1024
+    hidden_scale: 4
+    max_period: 10000
+    num_heads: 16
+    num_layers: 24
+  lookup_table:
+    dim: 1024
+    n_bins: 4000
+    tokenizer: sentencepiece
+    tokenizer_path: hf://kyutai/pocket-tts-without-voice-cloning/languages/german/tokenizer.model@main
+mimi:
+  dtype: float32
+  sample_rate: 24000
+  inner_dim: 32
+  outer_dim: 512
+  channels: 1
+  frame_rate: 12.5
+  seanet:
+    dimension: 512
+    channels: 1
+    n_filters: 64
+    n_residual_layers: 1
+    ratios: [6, 5, 4]
+    kernel_size: 7
+    residual_kernel_size: 3
+    last_kernel_size: 3
+    dilation_base: 2
+    pad_mode: constant
+    compress: 2
+  transformer:
+    d_model: 512
+    input_dimension: 512
+    output_dimensions: [512]
+    num_heads: 8
+    num_layers: 2
+    layer_scale: 0.01
+    context: 250
+    dim_feedforward: 2048
+  quantizer:
+    dimension: 32
+    output_dimension: 512
+"#;
+        let config: PocketTTSPackConfig = serde_yaml::from_str(yaml).expect("parse upstream pack yaml");
+        assert!(config.flow_lm.insert_bos_before_voice);
+        assert_eq!(config.flow_lm.transformer.num_layers, 24);
+        assert_eq!(config.mimi.inner_dim, Some(32));
+        assert_eq!(config.model_recommended_frames_after_eos, Some(4));
     }
 }

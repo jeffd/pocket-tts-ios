@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use candle_core::Device;
 
 use crate::audio;
-use crate::config::TTSConfig;
+use crate::config::{PocketTTSModelInfo, TTSConfig};
 use crate::error::PocketTTSError;
 use crate::models::PocketTTSModel;
 use crate::{AudioChunk, SynthesisResult, TTSEventHandler};
@@ -25,6 +25,11 @@ pub struct PocketTTSEngine {
 impl PocketTTSEngine {
     /// Create new engine and load model from path
     pub fn new(model_path: String) -> Result<Self, PocketTTSError> {
+        Self::new_with_variant(model_path, None)
+    }
+
+    /// Create new engine and load a specific language pack from a model root.
+    pub fn new_with_variant(model_path: String, variant: Option<String>) -> Result<Self, PocketTTSError> {
         let path = PathBuf::from(&model_path);
 
         if !path.exists() {
@@ -35,7 +40,7 @@ impl PocketTTSEngine {
         let device = Device::Cpu;
 
         // Load model
-        let model = PocketTTSModel::load(&path, &device)?;
+        let model = PocketTTSModel::load_with_variant(&path, variant.as_deref(), &device)?;
 
         Ok(Self {
             model: Arc::new(Mutex::new(Some(model))),
@@ -52,12 +57,33 @@ impl PocketTTSEngine {
 
     /// Get model version
     pub fn model_version(&self) -> String {
-        "1.0.2".to_string()
+        self.model_info()
+            .map(|info| format!("2.0.0 ({})", info.variant))
+            .unwrap_or_else(|_| "2.0.0".to_string())
     }
 
     /// Get parameter count
     pub fn parameter_count(&self) -> u64 {
-        117_856_642
+        self.model
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(PocketTTSModel::parameter_count))
+            .unwrap_or(0)
+    }
+
+    pub fn model_info(&self) -> Result<PocketTTSModelInfo, PocketTTSError> {
+        let guard = self
+            .model
+            .lock()
+            .map_err(|_| PocketTTSError::InferenceFailed("Lock error".into()))?;
+        guard
+            .as_ref()
+            .map(|model| model.model_info().clone())
+            .ok_or(PocketTTSError::ModelNotLoaded)
+    }
+
+    pub fn loaded_variant(&self) -> String {
+        self.model_info().map(|info| info.variant).unwrap_or_default()
     }
 
     /// Configure synthesis parameters

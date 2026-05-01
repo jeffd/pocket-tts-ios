@@ -6,6 +6,8 @@
 // Allow clippy warnings in generated UniFFI code
 #![allow(clippy::empty_line_after_doc_comments)]
 
+use std::sync::Arc;
+
 pub mod audio;
 pub mod audio_analysis;
 pub mod config;
@@ -26,7 +28,7 @@ mod error_tests;
 #[cfg(test)]
 mod lib_tests;
 
-pub use config::{PocketVoiceInfo, TTSConfig};
+pub use config::{PocketTTSModelInfo, PocketTTSVariantInfo, PocketVoiceInfo, TTSConfig};
 pub use engine::PocketTTSEngine;
 pub use error::PocketTTSError;
 pub use tokenizer::PocketTTSTokenizer;
@@ -42,6 +44,24 @@ pub fn version() -> String {
 /// Get available voices
 pub fn available_voices() -> Vec<PocketVoiceInfo> {
     voices::available_voice_infos()
+}
+
+/// Get available shipped language packs.
+pub fn available_variants() -> Vec<PocketTTSVariantInfo> {
+    config::available_variant_infos()
+}
+
+/// Load an engine by selecting a pack from a model root.
+pub fn load_engine_with_variant(model_path: String, variant: String) -> Result<Arc<PocketTTSEngine>, PocketTTSError> {
+    Ok(Arc::new(PocketTTSEngine::new_with_variant(model_path, Some(variant))?))
+}
+
+/// Load a tokenizer by selecting a pack from a model root.
+pub fn load_tokenizer_with_variant(
+    model_path: String,
+    variant: String,
+) -> Result<Arc<PocketTTSTokenizer>, PocketTTSError> {
+    Ok(Arc::new(PocketTTSTokenizer::new_with_variant(model_path, Some(variant))?))
 }
 
 /// Audio chunk for streaming synthesis

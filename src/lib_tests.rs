@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::{available_voices, version, AudioChunk, SynthesisResult};
+    use crate::{available_variants, available_voices, version, AudioChunk, SynthesisResult};
 
     #[test]
     fn test_version_format() {
@@ -25,7 +25,7 @@ mod tests {
     #[test]
     fn test_available_voices_count() {
         let voices = available_voices();
-        assert_eq!(voices.len(), 12, "Should have 12 built-in voices");
+        assert_eq!(voices.len(), 21, "Should expose the full upstream 21-voice catalog");
     }
 
     #[test]
@@ -41,17 +41,26 @@ mod tests {
         let voices = available_voices();
         let expected_names = [
             "Alba",
-            "Marius",
-            "Javert",
-            "Jean",
-            "Fantine",
-            "Cosette",
-            "Eponine",
+            "Anna",
             "Azelma",
             "Bill Boerst",
             "Caro Davy",
+            "Charles",
+            "Cosette",
+            "Eponine",
+            "Eve",
+            "Fantine",
+            "George",
+            "Jane",
+            "Javert",
+            "Jean",
+            "Marius",
+            "Mary",
+            "Michael",
+            "Paul",
             "Peter Yearsley",
             "Stuart Bell",
+            "Vera",
         ];
 
         for (voice, expected) in voices.iter().zip(expected_names.iter()) {
@@ -62,8 +71,8 @@ mod tests {
     #[test]
     fn test_available_voices_genders() {
         let voices = available_voices();
-        let female_indices = [4, 5, 6, 7, 9];
-        let male_indices = [0, 1, 2, 3, 8, 10, 11];
+        let female_indices = [1, 2, 4, 6, 7, 8, 9, 11, 15, 20];
+        let male_indices = [0, 3, 5, 10, 12, 13, 14, 16, 17, 18, 19];
 
         for voice in &voices {
             if female_indices.contains(&(voice.index as usize)) {
@@ -88,17 +97,26 @@ mod tests {
         let voices = available_voices();
         let expected = [
             (0, "alba", "reading"),
-            (1, "marius", "legacy"),
-            (2, "javert", "legacy"),
-            (3, "jean", "conversation"),
-            (4, "fantine", "reading"),
-            (5, "cosette", "legacy"),
-            (6, "eponine", "reading"),
-            (7, "azelma", "reading"),
-            (8, "bill_boerst", "reading"),
-            (9, "caro_davy", "reading"),
-            (10, "peter_yearsley", "reading"),
-            (11, "stuart_bell", "reading"),
+            (1, "anna", "reading"),
+            (2, "azelma", "reading"),
+            (3, "bill_boerst", "reading"),
+            (4, "caro_davy", "reading"),
+            (5, "charles", "reading"),
+            (6, "cosette", "reading"),
+            (7, "eponine", "reading"),
+            (8, "eve", "reading"),
+            (9, "fantine", "reading"),
+            (10, "george", "reading"),
+            (11, "jane", "reading"),
+            (12, "javert", "reading"),
+            (13, "jean", "reading"),
+            (14, "marius", "reading"),
+            (15, "mary", "reading"),
+            (16, "michael", "reading"),
+            (17, "paul", "reading"),
+            (18, "peter_yearsley", "reading"),
+            (19, "stuart_bell", "reading"),
+            (20, "vera", "reading"),
         ];
 
         for (voice, (index, slug, style)) in voices.iter().zip(expected.iter()) {
@@ -106,6 +124,23 @@ mod tests {
             assert_eq!(voice.slug, *slug);
             assert_eq!(voice.style, *style);
         }
+    }
+
+    #[test]
+    fn test_available_variants_count() {
+        let variants = available_variants();
+        assert_eq!(variants.len(), 12);
+    }
+
+    #[test]
+    fn test_available_variants_include_default_and_preview() {
+        let variants = available_variants();
+        assert!(variants
+            .iter()
+            .any(|variant| variant.slug == "english" && variant.is_recommended_default));
+        assert!(variants
+            .iter()
+            .any(|variant| variant.slug == "spanish_24l" && variant.is_preview));
     }
 
     #[test]

@@ -87,6 +87,7 @@ pub struct StreamingMimiState {
 #[derive(Debug, Clone)]
 pub struct MimiConfig {
     pub latent_dim: usize,
+    pub encoder_output_dim: usize,
     pub mimi_dim: usize,
     pub sample_rate: usize,
     pub frame_rate: f32,
@@ -100,6 +101,7 @@ impl Default for MimiConfig {
     fn default() -> Self {
         Self {
             latent_dim: 32,
+            encoder_output_dim: 512,
             mimi_dim: 512,
             sample_rate: 24000,
             frame_rate: 12.5,
@@ -1926,7 +1928,7 @@ impl MimiEncoder {
         let encoder_transformer = EncoderTransformer::new(
             config.mimi_dim,
             config.num_transformer_layers,
-            250,
+            config.transformer_context,
             vb.pp("encoder_transformer"),
         )?;
 
@@ -1944,7 +1946,7 @@ impl MimiEncoder {
         let downsample = if downsample_stride > 1 {
             Some(Conv1d::new_no_bias_with_stride_pad(
                 config.mimi_dim,
-                config.mimi_dim,
+                config.encoder_output_dim,
                 downsample_stride * 2,
                 downsample_stride,
                 PadMode::Replicate,
@@ -1965,7 +1967,7 @@ impl MimiEncoder {
     /// Encode audio to Mimi latents
     ///
     /// Input: [batch, channels, samples]
-    /// Output: [batch, 512, frames]
+    /// Output: [batch, latent_dim, frames]
     pub fn encode_to_latent(&self, audio: &Tensor) -> Result<Tensor> {
         let padded = pad_for_conv1d(audio, self.frame_size, self.frame_size)?;
 

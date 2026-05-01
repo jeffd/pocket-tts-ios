@@ -49,6 +49,54 @@ public actor PocketTTSSwift {
         }
     }
 
+    /// Shipped language pack metadata.
+    public struct Variant: Sendable, Identifiable {
+        public let id: String
+        public let slug: String
+        public let language: String
+        public let displayName: String
+        public let numLayers: UInt32
+        public let isPreview: Bool
+        public let isRecommendedDefault: Bool
+
+        init(info: PocketTtsVariantInfo) {
+            self.id = info.slug
+            self.slug = info.slug
+            self.language = info.language
+            self.displayName = info.displayName
+            self.numLayers = info.numLayers
+            self.isPreview = info.isPreview
+            self.isRecommendedDefault = info.isRecommendedDefault
+        }
+    }
+
+    /// Loaded model pack metadata.
+    public struct ModelInfo: Sendable {
+        public let variant: String
+        public let language: String
+        public let displayName: String
+        public let numLayers: UInt32
+        public let sampleRate: UInt32
+        public let frameRate: Float
+        public let voiceCount: UInt32
+        public let supportsVoiceCloning: Bool
+        public let isPreview: Bool
+        public let usesLegacyLayout: Bool
+
+        init(info: PocketTtsModelInfo) {
+            self.variant = info.variant
+            self.language = info.language
+            self.displayName = info.displayName
+            self.numLayers = info.numLayers
+            self.sampleRate = info.sampleRate
+            self.frameRate = info.frameRate
+            self.voiceCount = info.voiceCount
+            self.supportsVoiceCloning = info.supportsVoiceCloning
+            self.isPreview = info.isPreview
+            self.usesLegacyLayout = info.usesLegacyLayout
+        }
+    }
+
     /// Configuration options
     public struct Config: Sendable {
         public var voiceIndex: UInt32
@@ -86,18 +134,29 @@ public actor PocketTTSSwift {
 
     private var engine: PocketTtsEngine?
     private let modelPath: String
+    private let variant: String?
 
     // MARK: - Initialization
 
     public init(modelPath: String) {
         self.modelPath = modelPath
+        self.variant = nil
+    }
+
+    public init(modelRootPath: String, variant: String) {
+        self.modelPath = modelRootPath
+        self.variant = variant
     }
 
     // MARK: - Public API
 
     /// Load the TTS model
     public func load() async throws {
-        engine = try PocketTtsEngine(modelPath: modelPath)
+        if let variant {
+            engine = try loadEngineWithVariant(modelPath: modelPath, variant: variant)
+        } else {
+            engine = try PocketTtsEngine(modelPath: modelPath)
+        }
     }
 
     /// Check if model is loaded
@@ -142,6 +201,11 @@ public actor PocketTTSSwift {
                 description: info.description
             )
         }
+    }
+
+    /// Get available shipped language packs.
+    public static var variants: [Variant] {
+        availableVariants().map(Variant.init(info:))
     }
 
     /// Synthesize text to audio
@@ -198,7 +262,7 @@ public actor PocketTTSSwift {
 
             Task {
                 do {
-                    try engine.startStreaming(text: text, handler: handler)
+                    try engine.startTrueStreaming(text: text, handler: handler)
                 } catch {
                     continuation.finish(throwing: error)
                 }
@@ -214,6 +278,19 @@ public actor PocketTTSSwift {
     /// Model version
     public var version: String {
         engine?.modelVersion() ?? "unknown"
+    }
+
+    /// Loaded model pack metadata.
+    public var modelInfo: ModelInfo? {
+        guard let engine, let info = try? engine.modelInfo() else {
+            return nil
+        }
+        return ModelInfo(info: info)
+    }
+
+    public var loadedVariant: String? {
+        let variant = engine?.loadedVariant()
+        return variant?.isEmpty == false ? variant : nil
     }
 
     /// Parameter count

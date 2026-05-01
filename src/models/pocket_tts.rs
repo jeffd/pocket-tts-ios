@@ -7,17 +7,169 @@
 //! https://github.com/babybirdprd/pocket-tts
 //! Licensed under MIT
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 
 use super::flowlm::{FlowLM, FlowLMConfig, LatentStreamControl};
-use super::mimi::{MimiConfig, MimiDecoder, MimiEncoder};
-use crate::config::TTSConfig;
+use super::mimi::{MimiConfig, MimiDecoder, MimiEncoder, StreamingMimiState};
+use crate::config::{
+    default_variant_slug, variant_info_for_slug, PocketTTSModelInfo, PocketTTSPackConfig, PocketTTSVariantInfo,
+    TTSConfig,
+};
 use crate::error::PocketTTSError;
 use crate::modules::embeddings::{VoiceBank, VoiceEmbedding};
 use crate::tokenizer::PocketTokenizer;
+
+#[derive(Debug, Clone)]
+struct ResolvedModelPack {
+    variant: String,
+    variant_info: PocketTTSVariantInfo,
+    model_path: PathBuf,
+    tokenizer_path: PathBuf,
+    voices_dir: PathBuf,
+    config: PocketTTSPackConfig,
+    uses_legacy_layout: bool,
+}
+
+impl ResolvedModelPack {
+    fn model_info(&self, voice_count: usize, supports_voice_cloning: bool) -> PocketTTSModelInfo {
+        PocketTTSModelInfo {
+            variant: self.variant.clone(),
+            language: self.variant_info.language.clone(),
+            display_name: self.variant_info.display_name.clone(),
+            num_layers: self.config.flow_lm.transformer.num_layers as u32,
+            sample_rate: self.config.mimi.sample_rate as u32,
+            frame_rate: self.config.mimi.frame_rate,
+            voice_count: voice_count as u32,
+            supports_voice_cloning,
+            is_preview: self.variant_info.is_preview,
+            uses_legacy_layout: self.uses_legacy_layout,
+        }
+    }
+}
+
+fn is_explicit_pack_dir(path: &Path) -> bool {
+    path.join("model.safetensors").exists()
+        || path.join("config.yaml").exists()
+        || path.join("tokenizer.model").exists()
+}
+
+fn fallback_variant_info(slug: &str, num_layers: usize) -> PocketTTSVariantInfo {
+    variant_info_for_slug(slug).unwrap_or(PocketTTSVariantInfo {
+        slug: slug.into(),
+        language: slug.replace('_', " "),
+        display_name: slug.replace('_', " "),
+        num_layers: num_layers as u32,
+        is_preview: num_layers > 6,
+        is_recommended_default: false,
+    })
+}
+
+fn resolve_model_pack(model_root: &Path, variant: Option<&str>) -> Result<ResolvedModelPack, PocketTTSError> {
+    let requested_variant = variant.unwrap_or(default_variant_slug());
+
+    let pack_dir = if is_explicit_pack_dir(model_root) {
+        model_root.to_path_buf()
+    } else if model_root.join(requested_variant).is_dir() {
+        model_root.join(requested_variant)
+    } else if model_root.join(default_variant_slug()).is_dir() {
+        model_root.join(default_variant_slug())
+    } else {
+        return Err(PocketTTSError::ModelLoadFailed(format!(
+            "Could not resolve model pack in {}",
+            model_root.display()
+        )));
+    };
+
+    let uses_legacy_layout = !pack_dir.join("config.yaml").exists();
+    let variant_slug = if is_explicit_pack_dir(model_root) && variant.is_some() {
+        requested_variant.to_string()
+    } else {
+        pack_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|slug| variant_info_for_slug(slug).is_some())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| default_variant_slug().to_string())
+    };
+
+    let config = if pack_dir.join("config.yaml").exists() {
+        PocketTTSPackConfig::from_yaml_path(&pack_dir.join("config.yaml"))?
+    } else {
+        PocketTTSPackConfig::legacy_default()
+    };
+
+    let model_path = pack_dir.join("model.safetensors");
+    if !model_path.exists() {
+        return Err(PocketTTSError::ModelLoadFailed(format!(
+            "Missing model weights at {}",
+            model_path.display()
+        )));
+    }
+
+    let tokenizer_path = pack_dir.join("tokenizer.model");
+    if !tokenizer_path.exists() {
+        return Err(PocketTTSError::ModelLoadFailed(format!(
+            "Missing tokenizer at {}",
+            tokenizer_path.display()
+        )));
+    }
+
+    let voices_dir = if pack_dir.join("voices").is_dir() {
+        pack_dir.join("voices")
+    } else if pack_dir.join("embeddings").is_dir() {
+        pack_dir.join("embeddings")
+    } else {
+        return Err(PocketTTSError::ModelLoadFailed(format!(
+            "Missing voices directory in {}",
+            pack_dir.display()
+        )));
+    };
+
+    let variant_info = fallback_variant_info(&variant_slug, config.flow_lm.transformer.num_layers);
+
+    Ok(ResolvedModelPack {
+        variant: variant_slug,
+        variant_info,
+        model_path,
+        tokenizer_path,
+        voices_dir,
+        config,
+        uses_legacy_layout,
+    })
+}
+
+fn flowlm_config_from_pack(config: &PocketTTSPackConfig) -> FlowLMConfig {
+    FlowLMConfig {
+        vocab_size: config.flow_lm.lookup_table.n_bins + 1,
+        hidden_size: config.flow_lm.transformer.d_model,
+        intermediate_size: config.flow_lm.transformer.d_model * config.flow_lm.transformer.hidden_scale,
+        num_layers: config.flow_lm.transformer.num_layers,
+        num_heads: config.flow_lm.transformer.num_heads,
+        max_seq_len: 2048,
+        rope_base: config.flow_lm.transformer.max_period,
+        rms_norm_eps: 1e-5,
+        latent_dim: config.mimi.quantizer.dimension,
+        flow_dim: config.flow_lm.flow.dim,
+        flow_depth: config.flow_lm.flow.depth,
+        insert_bos_before_voice: config.flow_lm.insert_bos_before_voice,
+        model_recommended_frames_after_eos: config.model_recommended_frames_after_eos,
+    }
+}
+
+fn mimi_config_from_pack(config: &PocketTTSPackConfig) -> MimiConfig {
+    MimiConfig {
+        latent_dim: config.mimi.quantizer.dimension,
+        encoder_output_dim: config.mimi.inner_dim.unwrap_or(config.mimi.seanet.dimension),
+        mimi_dim: config.mimi.outer_dim.unwrap_or(config.mimi.seanet.dimension),
+        sample_rate: config.mimi.sample_rate,
+        frame_rate: config.mimi.frame_rate,
+        num_transformer_layers: config.mimi.transformer.num_layers,
+        transformer_context: config.mimi.transformer.context,
+    }
+}
 
 /// Complete Pocket TTS Model
 pub struct PocketTTSModel {
@@ -34,49 +186,63 @@ pub struct PocketTTSModel {
     /// Each tensor corresponds to one autoregressive step.
     noise_tensors: Option<Vec<Tensor>>,
     speaker_proj: Option<Tensor>,
+    pack_config: PocketTTSPackConfig,
+    model_info: PocketTTSModelInfo,
 }
 
 impl PocketTTSModel {
     /// Load model from directory containing all components
     pub fn load<P: AsRef<Path>>(model_dir: P, device: &Device) -> std::result::Result<Self, PocketTTSError> {
-        let model_dir = model_dir.as_ref();
+        Self::load_with_variant(model_dir, None::<&str>, device)
+    }
 
-        // Load model weights using memory-mapped file
-        let model_path = model_dir.join("model.safetensors");
+    /// Load model from a root directory containing one or more language packs.
+    pub fn load_with_variant<P: AsRef<Path>, S: AsRef<str>>(
+        model_dir: P,
+        variant: Option<S>,
+        device: &Device,
+    ) -> std::result::Result<Self, PocketTTSError> {
+        let resolved_pack = resolve_model_pack(model_dir.as_ref(), variant.as_ref().map(AsRef::as_ref))?;
 
-        // Create VarBuilder from safetensors file
         let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&[&model_path], DType::F32, device)
+            VarBuilder::from_mmaped_safetensors(&[&resolved_pack.model_path], DType::F32, device)
                 .map_err(|e| PocketTTSError::ModelLoadFailed(e.to_string()))?
         };
 
-        // Load tokenizer (SentencePiece .model format)
-        let tokenizer_path = model_dir.join("tokenizer.model");
-        let tokenizer = PocketTokenizer::from_file(&tokenizer_path)?;
+        let tokenizer = PocketTokenizer::from_file(&resolved_pack.tokenizer_path)?;
 
-        // Initialize model components
-        let flowlm_config = FlowLMConfig::default();
+        let flowlm_config = flowlm_config_from_pack(&resolved_pack.config);
         let flowlm = FlowLM::new(flowlm_config.clone(), vb.pp("flow_lm"), device)
             .map_err(|e| PocketTTSError::ModelLoadFailed(format!("FlowLM: {}", e)))?;
 
+        let speaker_proj_input_dim = resolved_pack
+            .config
+            .mimi
+            .inner_dim
+            .unwrap_or(resolved_pack.config.mimi.seanet.dimension);
         let speaker_proj = vb
             .pp("flow_lm")
-            .get((flowlm_config.hidden_size, 512), "speaker_proj_weight")
-            .ok();
+            .get((flowlm_config.hidden_size, speaker_proj_input_dim), "speaker_proj_weight")
+            .ok()
+            .or_else(|| {
+                vb.pp("flow_lm")
+                    .get(
+                        (flowlm_config.hidden_size, resolved_pack.config.mimi.seanet.dimension),
+                        "speaker_proj_weight",
+                    )
+                    .ok()
+            });
 
-        // Load voice embeddings
-        let voices_dir = model_dir.join("voices");
-        let voice_bank = VoiceBank::load_from_dir(&voices_dir, device, speaker_proj.as_ref())
+        let voice_bank = VoiceBank::load_from_dir(&resolved_pack.voices_dir, device, speaker_proj.as_ref())
             .map_err(|e| PocketTTSError::ModelLoadFailed(format!("Failed to load voices: {}", e)))?;
 
-        let mimi_config = MimiConfig {
-            latent_dim: flowlm_config.latent_dim,
-            ..MimiConfig::default()
-        };
+        let mimi_config = mimi_config_from_pack(&resolved_pack.config);
         let mimi = MimiDecoder::new(mimi_config.clone(), vb.pp("mimi"))
             .map_err(|e| PocketTTSError::ModelLoadFailed(format!("Mimi: {}", e)))?;
         let mimi_encoder = MimiEncoder::new(mimi_config, vb.pp("mimi"))
             .map_err(|e| PocketTTSError::ModelLoadFailed(format!("MimiEncoder: {}", e)))?;
+
+        let model_info = resolved_pack.model_info(voice_bank.len(), speaker_proj.is_some());
 
         Ok(Self {
             flowlm,
@@ -89,6 +255,8 @@ impl PocketTTSModel {
             custom_voice: None,
             noise_tensors: None,
             speaker_proj,
+            pack_config: resolved_pack.config,
+            model_info,
         })
     }
 
@@ -123,6 +291,43 @@ impl PocketTTSModel {
     /// Clear custom voice (use built-in)
     pub fn clear_custom_voice(&mut self) {
         self.custom_voice = None;
+    }
+
+    fn prepare_text_prompt(&self, text: &str) -> std::result::Result<String, PocketTTSError> {
+        let mut text = text.trim().to_string();
+        if text.is_empty() {
+            return Err(PocketTTSError::InferenceFailed("Text prompt cannot be empty".into()));
+        }
+
+        text = text.replace('\n', " ").replace('\r', " ");
+        while text.contains("  ") {
+            text = text.replace("  ", " ");
+        }
+
+        if self.pack_config.remove_semicolons {
+            text = text.replace(';', ",");
+        }
+
+        if let Some(first) = text.chars().next() {
+            if first.is_lowercase() {
+                let first_upper = first.to_uppercase().to_string();
+                text.replace_range(..first.len_utf8(), &first_upper);
+            }
+        }
+
+        if text.chars().last().is_some_and(|c| c.is_alphanumeric()) {
+            text.push('.');
+        }
+
+        if self.pack_config.pad_with_spaces_for_short_inputs && text.split_whitespace().count() < 5 {
+            text = format!("        {text}");
+        }
+
+        Ok(text)
+    }
+
+    pub fn model_info(&self) -> &PocketTTSModelInfo {
+        &self.model_info
     }
 
     /// Load pre-captured noise tensors from a directory for correlation testing.
@@ -294,14 +499,27 @@ impl PocketTTSModel {
             .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
 
         let seq_len = latents.dim(1).map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+        let input_dim = latents.dim(2).map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+        let output_dim = speaker_proj
+            .dim(0)
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+        let expected_input_dim = speaker_proj
+            .dim(1)
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+        if input_dim != expected_input_dim {
+            return Err(PocketTTSError::InferenceFailed(format!(
+                "Reference audio latents have dimension {}, expected {}",
+                input_dim, expected_input_dim
+            )));
+        }
         let latents_2d = latents
-            .reshape((seq_len, 512))
+            .reshape((seq_len, input_dim))
             .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
         let projected = latents_2d
             .matmul(&proj_t)
             .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
         let conditioning = projected
-            .reshape((1, seq_len, 1024))
+            .reshape((1, seq_len, output_dim))
             .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
         let conditioning = conditioning
             .squeeze(0)
@@ -310,25 +528,18 @@ impl PocketTTSModel {
         VoiceEmbedding::from_tensor(conditioning).map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))
     }
 
-    /// Synthesize text to audio (SYNC MODE)
+    /// Synthesize text to audio using the full sync path.
     ///
-    /// **NOTE: Not for current on-device use.** Latency is king for on-device TTS.
-    /// Use [`synthesize_true_streaming`] instead, which provides audio chunks
-    /// via callback with ~200ms Time To First Audio (TTFA).
-    ///
-    /// This sync mode exists for:
-    /// - Reference/debugging purposes
-    /// - Batch processing scenarios where latency doesn't matter
-    /// - Comparison testing against streaming mode
-    ///
-    /// The sync mode processes all tokens at once and returns complete audio,
-    /// which has higher latency but uses NON-CAUSAL transformer attention for
-    /// potentially different audio characteristics.
+    /// Keep this separate from `synthesize_true_streaming`: Reprise relies on
+    /// `PocketTTSEngine.synthesize` matching the demo app's Sync button exactly
+    /// because the true-streaming path has different audible quality.
     pub fn synthesize(&mut self, text: &str) -> std::result::Result<Vec<f32>, PocketTTSError> {
         eprintln!("[PocketTTS] synthesize called with text len: {}", text.len());
 
+        let prepared_text = self.prepare_text_prompt(text)?;
+
         // Tokenize text
-        let token_ids = self.tokenizer.encode(text)?;
+        let token_ids = self.tokenizer.encode(&prepared_text)?;
         eprintln!("[PocketTTS] tokenized to {} tokens: {:?}", token_ids.len(), token_ids);
 
         // Create tensor
@@ -369,7 +580,7 @@ impl PocketTTSModel {
             .map_err(|e| PocketTTSError::InferenceFailed(format!("FlowLM: {}", e)))?;
         eprintln!("[PocketTTS] latents shape: {:?}", latents.dims());
 
-        // DIAGNOSTIC: Log latent statistics to verify FlowLM output quality
+        // DIAGNOSTIC: Log latent statistics to verify FlowLM output quality.
         let latents_flat: Vec<f32> = latents
             .flatten_all()
             .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?
@@ -385,16 +596,15 @@ impl PocketTTSModel {
             lat_mean, lat_std, lat_min, lat_max
         );
 
-        // Denormalize latents before passing to Mimi
-        // Python: mimi_decoding_input = latent * emb_std + emb_mean
+        // Denormalize latents before passing to Mimi.
         let latents = self
             .flowlm
             .denormalize_latents(&latents)
             .map_err(|e| PocketTTSError::InferenceFailed(format!("Denormalize: {}", e)))?;
 
-        // Decode to audio using streaming mode with batch transformer
-        // IMPORTANT: The decoder transformer uses NON-CAUSAL attention, so it must
-        // process the full sequence at once (not frame-by-frame with KV cache)
+        // Decode as one full sequence. The decoder transformer uses non-causal
+        // attention, so this sync path must not be replaced by chunked true
+        // streaming when audio quality is the priority.
         eprintln!("[PocketTTS] decoding with Mimi (batch transformer, streaming SEANet)...");
         let audio = self
             .mimi
@@ -402,24 +612,60 @@ impl PocketTTSModel {
             .map_err(|e| PocketTTSError::InferenceFailed(format!("Mimi: {}", e)))?;
         eprintln!("[PocketTTS] audio tensor shape: {:?}", audio.dims());
 
-        // Note: Amplitude scaling is no longer needed after fixing SEANet to use batch mode
-        // which produces correct amplitude (~0.4-0.5) matching Python's streaming output
-
         // Convert to Vec<f32>
         let audio = audio.squeeze(0).map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
         let audio_vec: Vec<f32> = audio.to_vec1().map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
 
-        // Debug: check amplitude to verify audio has signal
+        // Debug: check amplitude to verify audio has signal.
         let audio_max = audio_vec.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
         let audio_mean = audio_vec.iter().map(|s| s.abs()).sum::<f32>() / audio_vec.len() as f32;
-        eprintln!(
-            "[PocketTTS] final audio samples: {} (expect ~78720 for test phrase)",
-            audio_vec.len()
-        );
+        eprintln!("[PocketTTS] final audio samples: {}", audio_vec.len());
         eprintln!("[PocketTTS] audio max amplitude: {:.4} (expect > 0.01)", audio_max);
         eprintln!("[PocketTTS] audio mean amplitude: {:.4}", audio_mean);
 
         Ok(audio_vec)
+    }
+
+    fn decode_streaming_batch(
+        mimi: &mut MimiDecoder,
+        mimi_state: &mut StreamingMimiState,
+        batch: &[Tensor],
+        emb_mean: &Tensor,
+        emb_std: &Tensor,
+    ) -> std::result::Result<Vec<f32>, PocketTTSError> {
+        let latents_batch = Tensor::cat(batch, 1).map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+        let denormalized = latents_batch
+            .broadcast_mul(emb_std)
+            .and_then(|t| t.broadcast_add(emb_mean))
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+        let audio = mimi
+            .forward_streaming_stateful(&denormalized, mimi_state)
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))?;
+
+        audio
+            .squeeze(0)
+            .and_then(|a| a.to_vec1())
+            .map_err(|e| PocketTTSError::InferenceFailed(e.to_string()))
+    }
+
+    fn queue_streaming_audio<F>(
+        pending_audio: &std::cell::RefCell<Option<Vec<f32>>>,
+        audio_vec: Vec<f32>,
+        chunk_callback: &mut F,
+    ) -> bool
+    where
+        F: FnMut(&[f32], bool) -> bool,
+    {
+        if audio_vec.is_empty() {
+            return true;
+        }
+
+        let previous = pending_audio.borrow_mut().replace(audio_vec);
+        if let Some(previous) = previous {
+            chunk_callback(&previous, false)
+        } else {
+            true
+        }
     }
 
     /// True streaming synthesis - yields audio as soon as possible (PREFERRED METHOD)
@@ -451,8 +697,10 @@ impl PocketTTSModel {
     {
         use std::cell::RefCell;
 
+        let prepared_text = self.prepare_text_prompt(text)?;
+
         // Tokenize ALL text upfront (not chunked)
-        let token_ids = self.tokenizer.encode(text)?;
+        let token_ids = self.tokenizer.encode(&prepared_text)?;
 
         // Create tensor for all tokens
         let token_tensor = Tensor::from_vec(
@@ -510,6 +758,7 @@ impl PocketTTSModel {
 
         // State for the callback
         let current_batch: RefCell<Vec<Tensor>> = RefCell::new(Vec::new());
+        let pending_audio_chunk: RefCell<Option<Vec<f32>>> = RefCell::new(None);
         let should_continue = RefCell::new(true);
         let callback_error: RefCell<Option<PocketTTSError>> = RefCell::new(None);
 
@@ -540,53 +789,21 @@ impl PocketTTSModel {
                 if batch_ready && !current_batch.borrow().is_empty() {
                     let batch: Vec<Tensor> = current_batch.borrow_mut().drain(..).collect();
 
-                    // Concatenate batch latents: [1, n, 32]
-                    let latents_batch = match Tensor::cat(&batch, 1) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            *callback_error.borrow_mut() = Some(PocketTTSError::InferenceFailed(e.to_string()));
-                            *should_continue.borrow_mut() = false;
-                            return LatentStreamControl::Stop;
-                        },
-                    };
-
-                    // Denormalize latents before Mimi
-                    let denormalized =
-                        match latents_batch.broadcast_mul(&emb_std).and_then(|t| t.broadcast_add(&emb_mean)) {
-                            Ok(d) => d,
+                    let audio_vec = {
+                        // SAFETY: Access mimi through raw pointer - see safety comment above
+                        let mimi = unsafe { &mut *mimi_ptr };
+                        let mut state = mimi_state.borrow_mut();
+                        match Self::decode_streaming_batch(mimi, &mut state, &batch, &emb_mean, &emb_std) {
+                            Ok(v) => v,
                             Err(e) => {
-                                *callback_error.borrow_mut() = Some(PocketTTSError::InferenceFailed(e.to_string()));
+                                *callback_error.borrow_mut() = Some(e);
                                 *should_continue.borrow_mut() = false;
                                 return LatentStreamControl::Stop;
                             },
-                        };
-
-                    // SAFETY: Access mimi through raw pointer - see safety comment above
-                    let mimi = unsafe { &mut *mimi_ptr };
-
-                    // Decode using TRUE streaming with persistent state
-                    // This maintains ConvTranspose1d partial buffers across batches
-                    let audio = match mimi.forward_streaming_stateful(&denormalized, &mut mimi_state.borrow_mut()) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            *callback_error.borrow_mut() = Some(PocketTTSError::InferenceFailed(e.to_string()));
-                            *should_continue.borrow_mut() = false;
-                            return LatentStreamControl::Stop;
-                        },
+                        }
                     };
 
-                    // Extract samples - no crossfade needed, Mimi handles boundaries
-                    let audio_vec: Vec<f32> = match audio.squeeze(0).and_then(|a| a.to_vec1()) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            *callback_error.borrow_mut() = Some(PocketTTSError::InferenceFailed(e.to_string()));
-                            *should_continue.borrow_mut() = false;
-                            return LatentStreamControl::Stop;
-                        },
-                    };
-
-                    // Callback with audio chunk directly
-                    if !audio_vec.is_empty() && !chunk_callback(&audio_vec, is_eos) {
+                    if !Self::queue_streaming_audio(&pending_audio_chunk, audio_vec, &mut chunk_callback) {
                         *should_continue.borrow_mut() = false;
                         return LatentStreamControl::Stop;
                     }
@@ -607,6 +824,28 @@ impl PocketTTSModel {
         // Handle FlowLM errors
         result.map_err(|e| PocketTTSError::InferenceFailed(format!("FlowLM streaming: {}", e)))?;
 
+        if !*should_continue.borrow() {
+            return Ok(());
+        }
+
+        let remaining_batch = current_batch.into_inner();
+        if !remaining_batch.is_empty() {
+            let audio_vec = {
+                // SAFETY: Access mimi through raw pointer - see safety comment above
+                let mimi = unsafe { &mut *mimi_ptr };
+                let mut state = mimi_state.borrow_mut();
+                Self::decode_streaming_batch(mimi, &mut state, &remaining_batch, &emb_mean, &emb_std)?
+            };
+
+            if !Self::queue_streaming_audio(&pending_audio_chunk, audio_vec, &mut chunk_callback) {
+                return Ok(());
+            }
+        }
+
+        if let Some(final_chunk) = pending_audio_chunk.into_inner() {
+            chunk_callback(&final_chunk, true);
+        }
+
         Ok(())
     }
 
@@ -622,7 +861,11 @@ impl PocketTTSModel {
 
     /// Get model version
     pub fn version(&self) -> &str {
-        "1.0.2"
+        "2.0.0"
+    }
+
+    pub fn loaded_variant(&self) -> &str {
+        &self.model_info.variant
     }
 
     /// Decode raw latents to audio (for reference testing)
@@ -637,7 +880,7 @@ impl PocketTTSModel {
         latents_f32: &[f32],
         num_frames: usize,
     ) -> std::result::Result<Vec<f32>, PocketTTSError> {
-        let latent_dim = 32;
+        let latent_dim = self.flowlm.config().latent_dim;
         let expected_len = num_frames * latent_dim;
 
         if latents_f32.len() != expected_len {
@@ -677,8 +920,10 @@ impl PocketTTSModel {
     ) -> std::result::Result<(Vec<f32>, Vec<f32>, [usize; 3]), PocketTTSError> {
         eprintln!("[PocketTTS] synthesize_with_latents called with text len: {}", text.len());
 
+        let prepared_text = self.prepare_text_prompt(text)?;
+
         // Tokenize text
-        let token_ids = self.tokenizer.encode(text)?;
+        let token_ids = self.tokenizer.encode(&prepared_text)?;
         eprintln!("[PocketTTS] tokenized to {} tokens: {:?}", token_ids.len(), token_ids);
 
         // Create tensor
@@ -753,7 +998,8 @@ impl PocketTTSModel {
     ) -> std::result::Result<Vec<f32>, PocketTTSError> {
         eprintln!("[PocketTTS] synthesize_with_mimi_dump");
 
-        let token_ids = self.tokenizer.encode(text)?;
+        let prepared_text = self.prepare_text_prompt(text)?;
+        let token_ids = self.tokenizer.encode(&prepared_text)?;
         let token_tensor = Tensor::from_vec(
             token_ids.iter().map(|&id| id as i64).collect::<Vec<_>>(),
             (1, token_ids.len()),
@@ -811,5 +1057,299 @@ impl std::fmt::Debug for PocketTTSModel {
             .field("sample_rate", &self.sample_rate())
             .field("voice_count", &self.voice_bank.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_model_pack, PocketTTSModel};
+    use crate::{audio, voices::VOICE_CATALOG};
+    use candle_core::Device;
+    use hound::{SampleFormat, WavReader};
+    use std::collections::HashSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("system time").as_nanos();
+        std::env::temp_dir().join(format!("pocket-tts-ios-{name}-{nanos}"))
+    }
+
+    fn write_file(path: &Path, contents: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(path, contents).expect("write file");
+    }
+
+    fn write_voice_fixture_dir(dir: &Path) {
+        fs::create_dir_all(dir).expect("create voices dir");
+        for spec in VOICE_CATALOG {
+            write_file(&dir.join(spec.bundled_filename), "voice");
+        }
+    }
+
+    fn pack_yaml(variant: &str, num_layers: usize) -> String {
+        format!(
+            r#"
+weights_path: hf://kyutai/pocket-tts/languages/{variant}/model.safetensors@main
+weights_path_without_voice_cloning: hf://kyutai/pocket-tts-without-voice-cloning/languages/{variant}/model.safetensors@main
+flow_lm:
+  insert_bos_before_voice: true
+  dtype: float32
+  flow:
+    depth: 6
+    dim: 512
+  transformer:
+    d_model: 1024
+    hidden_scale: 4
+    max_period: 10000
+    num_heads: 16
+    num_layers: {num_layers}
+  lookup_table:
+    dim: 1024
+    n_bins: 4000
+    tokenizer: sentencepiece
+    tokenizer_path: hf://kyutai/pocket-tts-without-voice-cloning/languages/{variant}/tokenizer.model@main
+mimi:
+  dtype: float32
+  sample_rate: 24000
+  inner_dim: 32
+  outer_dim: 512
+  channels: 1
+  frame_rate: 12.5
+  seanet:
+    dimension: 512
+    channels: 1
+    n_filters: 64
+    n_residual_layers: 1
+    ratios: [6, 5, 4]
+    kernel_size: 7
+    residual_kernel_size: 3
+    last_kernel_size: 3
+    dilation_base: 2
+    pad_mode: constant
+    compress: 2
+  transformer:
+    d_model: 512
+    input_dimension: 512
+    output_dimensions: [512]
+    num_heads: 8
+    num_layers: 2
+    layer_scale: 0.01
+    context: 250
+    dim_feedforward: 2048
+  quantizer:
+    dimension: 32
+    output_dimension: 512
+"#
+        )
+    }
+
+    fn load_wav_mono(path: &Path) -> (Vec<f32>, u32) {
+        let mut reader = WavReader::open(path).expect("open reference wav");
+        let spec = reader.spec();
+        let channels = spec.channels.max(1) as usize;
+
+        let interleaved: Vec<f32> = match spec.sample_format {
+            SampleFormat::Float => reader
+                .samples::<f32>()
+                .collect::<Result<Vec<_>, _>>()
+                .expect("read float samples"),
+            SampleFormat::Int => {
+                let scale = if spec.bits_per_sample > 0 {
+                    (1_i64 << (spec.bits_per_sample - 1)) as f32
+                } else {
+                    32_768.0
+                };
+                reader
+                    .samples::<i32>()
+                    .map(|sample| sample.map(|value| value as f32 / scale))
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("read int samples")
+            },
+        };
+
+        let samples = if channels == 1 {
+            interleaved
+        } else {
+            interleaved
+                .chunks(channels)
+                .map(|frame| frame.iter().copied().sum::<f32>() / channels as f32)
+                .collect()
+        };
+
+        (samples, spec.sample_rate)
+    }
+
+    fn smoke_model_root() -> PathBuf {
+        PathBuf::from(
+            std::env::var("POCKET_TTS_MODEL_ROOT")
+                .expect("POCKET_TTS_MODEL_ROOT must point at the pack root for ignored smoke tests"),
+        )
+    }
+
+    fn smoke_reference_audio_path() -> PathBuf {
+        PathBuf::from(
+            std::env::var("POCKET_TTS_REFERENCE_AUDIO")
+                .expect("POCKET_TTS_REFERENCE_AUDIO must point at a reference WAV for ignored smoke tests"),
+        )
+    }
+
+    fn smoke_variant(name: &str, default: &str) -> String {
+        std::env::var(name).unwrap_or_else(|_| default.to_string())
+    }
+
+    fn smoke_text_for_language(language: &str) -> (&'static str, &'static str) {
+        match language {
+            "french" => (
+                "Bonjour. Ceci est un test Pocket TTS.",
+                "Bonjour. Cette voix verifie le clonage audio.",
+            ),
+            "german" => (
+                "Hallo. Dies ist ein Pocket TTS Test.",
+                "Hallo. Diese Stimme prueft das Audio Cloning.",
+            ),
+            "italian" => (
+                "Ciao. Questo e un test Pocket TTS.",
+                "Ciao. Questa voce verifica il cloning audio.",
+            ),
+            "portuguese" => ("Ola. Este e um teste Pocket TTS.", "Ola. Esta voz valida o cloning por audio."),
+            "spanish" => (
+                "Hola. Esta es una prueba de Pocket TTS.",
+                "Hola. Esta voz valida el clon por audio.",
+            ),
+            _ => (
+                "Hello. This is a Pocket TTS smoke test.",
+                "Hello. This voice validates reference audio cloning.",
+            ),
+        }
+    }
+
+    fn run_pack_smoke_test(variant_env: &str, default_variant: &str) {
+        let model_root = smoke_model_root();
+        let reference_audio_path = smoke_reference_audio_path();
+        let variant = smoke_variant(variant_env, default_variant);
+        let device = Device::Cpu;
+        let mut model = PocketTTSModel::load_with_variant(&model_root, Some(variant.as_str()), &device)
+            .expect("load pack for smoke test");
+
+        assert_eq!(model.loaded_variant(), variant);
+        assert_eq!(model.model_info().voice_count as usize, VOICE_CATALOG.len());
+
+        let (preset_text, clone_text) = smoke_text_for_language(&model.model_info().language);
+
+        let preset_audio = model.synthesize(preset_text).expect("preset synthesis should succeed");
+        assert!(!preset_audio.is_empty(), "preset synthesis should return audio");
+
+        let (samples, sample_rate) = load_wav_mono(&reference_audio_path);
+        let samples = if sample_rate != model.sample_rate() {
+            audio::resample(&samples, sample_rate, model.sample_rate()).expect("resample reference audio")
+        } else {
+            samples
+        };
+
+        model.set_reference_audio(&samples).expect("reference audio should load");
+        let cloned_audio = model.synthesize(clone_text).expect("reference audio synthesis should succeed");
+        assert!(!cloned_audio.is_empty(), "reference audio synthesis should return audio");
+    }
+
+    #[test]
+    fn voice_catalog_uses_unique_upstream_filenames() {
+        let unique_filenames: HashSet<_> = VOICE_CATALOG.iter().map(|spec| spec.bundled_filename).collect();
+        assert_eq!(unique_filenames.len(), VOICE_CATALOG.len());
+    }
+
+    #[test]
+    fn resolves_legacy_flat_english_bundle() {
+        let root = unique_temp_dir("legacy-pack");
+        write_file(&root.join("model.safetensors"), "weights");
+        write_file(&root.join("tokenizer.model"), "tokenizer");
+        write_voice_fixture_dir(&root.join("voices"));
+
+        let pack = resolve_model_pack(&root, None).expect("resolve legacy bundle");
+        assert_eq!(pack.variant, "english");
+        assert!(pack.uses_legacy_layout);
+        assert_eq!(pack.config.flow_lm.transformer.num_layers, 6);
+        assert_eq!(
+            fs::read_dir(&pack.voices_dir).expect("read voices dir").count(),
+            VOICE_CATALOG.len()
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn resolves_stable_language_pack_bundle() {
+        let root = unique_temp_dir("stable-pack");
+        let pack_dir = root.join("german");
+        write_file(&pack_dir.join("model.safetensors"), "weights");
+        write_file(&pack_dir.join("tokenizer.model"), "tokenizer");
+        write_file(&pack_dir.join("config.yaml"), &pack_yaml("german", 6));
+        write_voice_fixture_dir(&pack_dir.join("voices"));
+
+        let pack = resolve_model_pack(&root, Some("german")).expect("resolve stable pack");
+        assert_eq!(pack.variant, "german");
+        assert!(!pack.uses_legacy_layout);
+        assert_eq!(pack.config.flow_lm.transformer.num_layers, 6);
+        assert_eq!(pack.voices_dir.file_name().and_then(|name| name.to_str()), Some("voices"));
+        assert_eq!(
+            fs::read_dir(&pack.voices_dir).expect("read voices dir").count(),
+            VOICE_CATALOG.len()
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn resolves_requested_pack_when_root_contains_legacy_embeddings_dir() {
+        let root = unique_temp_dir("root-with-legacy-embeddings");
+        fs::create_dir_all(root.join("embeddings")).expect("create legacy embeddings dir");
+        let pack_dir = root.join("english");
+        write_file(&pack_dir.join("model.safetensors"), "weights");
+        write_file(&pack_dir.join("tokenizer.model"), "tokenizer");
+        write_file(&pack_dir.join("config.yaml"), &pack_yaml("english", 6));
+        write_voice_fixture_dir(&pack_dir.join("voices"));
+
+        let pack = resolve_model_pack(&root, Some("english")).expect("resolve requested pack");
+        assert_eq!(pack.variant, "english");
+        assert!(!pack.uses_legacy_layout);
+        assert_eq!(pack.model_path, pack_dir.join("model.safetensors"));
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn resolves_preview_language_pack_bundle() {
+        let root = unique_temp_dir("preview-pack");
+        let pack_dir = root.join("spanish_24l");
+        write_file(&pack_dir.join("model.safetensors"), "weights");
+        write_file(&pack_dir.join("tokenizer.model"), "tokenizer");
+        write_file(&pack_dir.join("config.yaml"), &pack_yaml("spanish_24l", 24));
+        write_voice_fixture_dir(&pack_dir.join("voices"));
+
+        let pack = resolve_model_pack(&root, Some("spanish_24l")).expect("resolve preview pack");
+        assert_eq!(pack.variant, "spanish_24l");
+        assert_eq!(pack.config.flow_lm.transformer.num_layers, 24);
+        assert!(pack.variant_info.is_preview);
+        assert_eq!(
+            fs::read_dir(&pack.voices_dir).expect("read voices dir").count(),
+            VOICE_CATALOG.len()
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[ignore = "requires downloaded cloning-enabled stable pack plus POCKET_TTS_MODEL_ROOT and POCKET_TTS_REFERENCE_AUDIO"]
+    fn synthesizes_stable_pack_with_preset_and_reference_voice() {
+        run_pack_smoke_test("POCKET_TTS_STABLE_VARIANT", "english");
+    }
+
+    #[test]
+    #[ignore = "requires downloaded cloning-enabled preview pack plus POCKET_TTS_MODEL_ROOT and POCKET_TTS_REFERENCE_AUDIO"]
+    fn synthesizes_preview_pack_with_preset_and_reference_voice() {
+        run_pack_smoke_test("POCKET_TTS_PREVIEW_VARIANT", "spanish_24l");
     }
 }

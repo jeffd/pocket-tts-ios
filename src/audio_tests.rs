@@ -3,7 +3,8 @@
 #[cfg(test)]
 mod tests {
     use crate::audio::{
-        bytes_to_samples, duration_seconds, normalize, samples_to_bytes, samples_to_wav, CHANNELS, SAMPLE_RATE,
+        bytes_to_samples, duration_seconds, normalize, resample, samples_to_bytes, samples_to_wav, CHANNELS,
+        SAMPLE_RATE,
     };
 
     #[test]
@@ -119,6 +120,14 @@ mod tests {
     #[test]
     fn test_sample_rate_constant() {
         assert_eq!(SAMPLE_RATE, 24000);
+    }
+
+    #[test]
+    fn test_resample_handles_final_partial_chunk() {
+        let samples = vec![0.1f32; 1_536];
+        let resampled = resample(&samples, 48_000, 24_000).unwrap();
+
+        assert!(!resampled.is_empty());
     }
 
     #[test]

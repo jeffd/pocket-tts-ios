@@ -7,6 +7,17 @@ namespace pocket_tts_ios {
 
     // Available voices
     sequence<PocketVoiceInfo> available_voices();
+
+    // Available shipped language packs
+    sequence<PocketTTSVariantInfo> available_variants();
+
+    // Variant-aware engine loading from a model root
+    [Throws=PocketTTSError]
+    PocketTTSEngine load_engine_with_variant(string model_path, string variant);
+
+    // Variant-aware tokenizer loading from a model root
+    [Throws=PocketTTSError]
+    PocketTTSTokenizer load_tokenizer_with_variant(string model_path, string variant);
 };
 
 // Voice information
@@ -17,6 +28,28 @@ dictionary PocketVoiceInfo {
     string gender;
     string style;
     string description;
+};
+
+dictionary PocketTTSVariantInfo {
+    string slug;
+    string language;
+    string display_name;
+    u32 num_layers;
+    boolean is_preview;
+    boolean is_recommended_default;
+};
+
+dictionary PocketTTSModelInfo {
+    string variant;
+    string language;
+    string display_name;
+    u32 num_layers;
+    u32 sample_rate;
+    f32 frame_rate;
+    u32 voice_count;
+    boolean supports_voice_cloning;
+    boolean is_preview;
+    boolean uses_legacy_layout;
 };
 
 // TTS configuration
@@ -87,6 +120,9 @@ interface PocketTTSEngine {
     // Get model info
     string model_version();
     u64 parameter_count();
+    [Throws=PocketTTSError]
+    PocketTTSModelInfo model_info();
+    string loaded_variant();
 
     // Configure synthesis parameters
     [Throws=PocketTTSError]

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use sentencepiece::SentencePieceProcessor;
 
+use crate::config::default_variant_slug;
 use crate::error::PocketTTSError;
 
 /// Wrapper for the SentencePiece tokenizer
@@ -93,7 +94,19 @@ pub struct PocketTTSTokenizer {
 
 impl PocketTTSTokenizer {
     pub fn new(model_path: String) -> Result<Self, PocketTTSError> {
-        let tokenizer_path = PathBuf::from(model_path).join("tokenizer.model");
+        Self::new_with_variant(model_path, None)
+    }
+
+    pub fn new_with_variant(model_path: String, variant: Option<String>) -> Result<Self, PocketTTSError> {
+        let model_path = PathBuf::from(model_path);
+        let requested_variant = variant.as_deref().unwrap_or(default_variant_slug());
+        let tokenizer_path = if model_path.join("tokenizer.model").exists() {
+            model_path.join("tokenizer.model")
+        } else if model_path.join(requested_variant).join("tokenizer.model").exists() {
+            model_path.join(requested_variant).join("tokenizer.model")
+        } else {
+            model_path.join(default_variant_slug()).join("tokenizer.model")
+        };
         let tokenizer = PocketTokenizer::from_file(tokenizer_path)?;
         Ok(Self { tokenizer })
     }
@@ -112,7 +125,8 @@ mod tests {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         [
             manifest_dir.join("../reprise/Models/tokenizer.model"),
-            manifest_dir.join("../reprise/artifacts/pocket-tts-reading-voice-derivation/prepared-model/tokenizer.model"),
+            manifest_dir
+                .join("../reprise/artifacts/pocket-tts-reading-voice-derivation/prepared-model/tokenizer.model"),
         ]
         .into_iter()
         .find(|path| path.exists())
@@ -134,9 +148,7 @@ mod tests {
 
         let model_dir = tokenizer_path.parent().unwrap().to_string_lossy().to_string();
         let tokenizer = PocketTTSTokenizer::new(model_dir).expect("load bundled tokenizer");
-        let short_count = tokenizer
-            .count_tokens("Hello world.".to_string())
-            .expect("count short text");
+        let short_count = tokenizer.count_tokens("Hello world.".to_string()).expect("count short text");
         let long_count = tokenizer
             .count_tokens("Hello world. This is a longer PocketTTS chunking sample.".to_string())
             .expect("count longer text");

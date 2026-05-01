@@ -87,12 +87,19 @@ pub fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32
     let mut output = Vec::new();
     let input_frames: Vec<Vec<f32>> = vec![samples.to_vec()];
 
-    // Process in chunks
+    // Process in chunks. `process` requires exactly `chunk_size` input frames; the
+    // tail must use rubato's partial path so ordinary WAV lengths resample cleanly.
     for chunk in input_frames[0].chunks(chunk_size) {
         let input = vec![chunk.to_vec()];
-        let resampled = resampler
-            .process(&input, None)
-            .map_err(|e| PocketTTSError::AudioEncodingFailed(e.to_string()))?;
+        let resampled = if chunk.len() == chunk_size {
+            resampler
+                .process(&input, None)
+                .map_err(|e| PocketTTSError::AudioEncodingFailed(e.to_string()))?
+        } else {
+            resampler
+                .process_partial(Some(&input), None)
+                .map_err(|e| PocketTTSError::AudioEncodingFailed(e.to_string()))?
+        };
 
         if !resampled.is_empty() {
             output.extend_from_slice(&resampled[0]);
