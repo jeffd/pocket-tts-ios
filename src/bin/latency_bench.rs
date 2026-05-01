@@ -9,11 +9,13 @@
 //!   - RTF (Real-Time Factor): 3-4x on iPhone
 //!
 //! Usage:
-//!   cargo run --release --bin latency-bench -- --model-dir /path/to/model
-//!   cargo run --release --bin latency-bench -- --model-dir /path/to/model --iterations 10
-//!   cargo run --release --bin latency-bench -- --model-dir /path/to/model --streaming
+//!   cargo run --release --bin latency-bench -- --model-dir ./models/kyutai-pocket-ios
+//!   cargo run --release --bin latency-bench -- --model-dir ./models/kyutai-pocket-ios --iterations 10
+//!   cargo run --release --bin latency-bench -- --model-dir ./models/kyutai-pocket-ios --streaming
+//!   cargo run --release --bin latency-bench -- --model-dir ./models/kyutai-pocket-ios --variant german_24l
 
 use std::env;
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -49,6 +51,7 @@ struct LatencyResult {
     chunk_count: usize,
     avg_chunk_latency_ms: f64,
     first_chunk_samples: usize,
+    peak_rss_mb: f64,
 }
 
 impl LatencyResult {
@@ -64,7 +67,8 @@ impl LatencyResult {
     "rtf": {:.2},
     "chunk_count": {},
     "avg_chunk_latency_ms": {:.2},
-    "first_chunk_samples": {}
+    "first_chunk_samples": {},
+    "peak_rss_mb": {:.2}
   }}"#,
             self.phrase_type,
             self.text_length,
@@ -75,7 +79,8 @@ impl LatencyResult {
             self.rtf,
             self.chunk_count,
             self.avg_chunk_latency_ms,
-            self.first_chunk_samples
+            self.first_chunk_samples,
+            self.peak_rss_mb
         )
     }
 }
@@ -83,6 +88,7 @@ impl LatencyResult {
 /// Benchmark configuration
 struct BenchConfig {
     model_dir: PathBuf,
+    variant: Option<String>,
     iterations: usize,
     streaming: bool,
     true_streaming: bool,
@@ -100,7 +106,7 @@ fn main() {
     let config = parse_args();
 
     // Load model
-    let model = load_model(&config.model_dir);
+    let model = load_model(&config);
 
     // Run benchmarks
     let results = if config.true_streaming {
@@ -123,7 +129,8 @@ fn main() {
 fn parse_args() -> BenchConfig {
     let args: Vec<String> = env::args().collect();
     let mut config = BenchConfig {
-        model_dir: PathBuf::from("./model"),
+        model_dir: PathBuf::from("./models/kyutai-pocket-ios"),
+        variant: None,
         iterations: 5,
         streaming: false,
         true_streaming: false,
@@ -143,6 +150,12 @@ fn parse_args() -> BenchConfig {
             "--iterations" | "-n" => {
                 if i + 1 < args.len() {
                     config.iterations = args[i + 1].parse().unwrap_or(5);
+                    i += 1;
+                }
+            },
+            "--variant" | "-v" => {
+                if i + 1 < args.len() {
+                    config.variant = Some(args[i + 1].clone());
                     i += 1;
                 }
             },
@@ -185,7 +198,8 @@ fn print_usage() {
     println!("\nUsage:");
     println!("  cargo run --release --bin latency-bench -- [OPTIONS]");
     println!("\nOptions:");
-    println!("  -m, --model-dir PATH   Path to model directory (default: ./model)");
+    println!("  -m, --model-dir PATH   Path to model directory (default: ./models/kyutai-pocket-ios)");
+    println!("  -v, --variant SLUG     Optional model pack slug inside the model root");
     println!("  -n, --iterations N     Number of iterations per phrase (default: 5)");
     println!("  -s, --streaming        Use streaming synthesis mode (token-chunked)");
     println!("  -t, --true-streaming   Use true streaming mode (optimized TTFA)");
@@ -198,17 +212,17 @@ fn print_usage() {
     println!("  Per-latent: ~50ms");
 }
 
-fn load_model(model_dir: &Path) -> PocketTTSModel {
-    println!("Loading model from: {}", model_dir.display());
+fn load_model(config: &BenchConfig) -> PocketTTSModel {
+    println!("Loading model from: {}", config.model_dir.display());
 
-    if !model_dir.exists() {
-        eprintln!("ERROR: Model directory not found: {}", model_dir.display());
+    if !config.model_dir.exists() {
+        eprintln!("ERROR: Model directory not found: {}", config.model_dir.display());
         std::process::exit(1);
     }
 
     let start = Instant::now();
     let device = Device::Cpu;
-    let model = match PocketTTSModel::load(model_dir, &device) {
+    let model = match PocketTTSModel::load_with_variant(&config.model_dir, config.variant.as_deref(), &device) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("ERROR: Failed to load model: {:?}", e);
@@ -218,8 +232,23 @@ fn load_model(model_dir: &Path) -> PocketTTSModel {
 
     let load_time = start.elapsed();
     println!("Model loaded in {:.2}ms\n", load_time.as_secs_f64() * 1000.0);
+    println!("Loaded variant: {}", model.loaded_variant());
 
     model
+}
+
+fn peak_rss_mb() -> f64 {
+    let mut usage = MaybeUninit::<libc::rusage>::zeroed();
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    if rc != 0 {
+        return 0.0;
+    }
+    let usage = unsafe { usage.assume_init() };
+    #[cfg(target_os = "macos")]
+    let rss_bytes = usage.ru_maxrss as u64;
+    #[cfg(not(target_os = "macos"))]
+    let rss_bytes = (usage.ru_maxrss as u64) * 1024;
+    rss_bytes as f64 / (1024.0 * 1024.0)
 }
 
 /// Run synchronous synthesis benchmarks
@@ -268,6 +297,7 @@ fn run_sync_benchmarks(mut model: PocketTTSModel, config: &BenchConfig) -> Vec<L
                 chunk_count: 1,
                 avg_chunk_latency_ms: total_ms,
                 first_chunk_samples: audio.len(),
+                peak_rss_mb: peak_rss_mb(),
             };
 
             println!(
@@ -389,6 +419,7 @@ fn run_streaming_benchmarks(mut model: PocketTTSModel, config: &BenchConfig) -> 
                 chunk_count: chunks as usize,
                 avg_chunk_latency_ms: avg_chunk_latency,
                 first_chunk_samples: first_chunk_samples.load(Ordering::SeqCst) as usize,
+                peak_rss_mb: peak_rss_mb(),
             };
 
             println!(
@@ -515,6 +546,7 @@ fn run_true_streaming_benchmarks(mut model: PocketTTSModel, config: &BenchConfig
                 chunk_count: chunks as usize,
                 avg_chunk_latency_ms: avg_chunk_latency,
                 first_chunk_samples: first_chunk_samples.load(Ordering::SeqCst) as usize,
+                peak_rss_mb: peak_rss_mb(),
             };
 
             println!(
@@ -550,6 +582,10 @@ fn print_results(results: &[LatencyResult], config: &BenchConfig) {
     println!("\n╔══════════════════════════════════════════════════════════════╗");
     println!("║                    BENCHMARK SUMMARY                         ║");
     println!("╚══════════════════════════════════════════════════════════════╝\n");
+    if let Some(variant) = &config.variant {
+        println!("  Variant:   {}", variant);
+    }
+    println!();
 
     // Group by phrase type
     for phrase_type in ["short", "medium", "long"] {
@@ -566,6 +602,7 @@ fn print_results(results: &[LatencyResult], config: &BenchConfig) {
         let avg_rtf = phrase_results.iter().map(|r| r.rtf).sum::<f64>() / phrase_results.len() as f64;
 
         let avg_total = phrase_results.iter().map(|r| r.total_synthesis_ms).sum::<f64>() / phrase_results.len() as f64;
+        let avg_peak_rss = phrase_results.iter().map(|r| r.peak_rss_mb).sum::<f64>() / phrase_results.len() as f64;
 
         println!("  {} phrase:", phrase_type.to_uppercase());
         println!(
@@ -574,6 +611,7 @@ fn print_results(results: &[LatencyResult], config: &BenchConfig) {
         );
         println!("    Total:    {:.1}ms", avg_total);
         println!("    RTF:      {:.2}x", avg_rtf);
+        println!("    Peak RSS: {:.1} MB", avg_peak_rss);
 
         if config.streaming || config.true_streaming {
             let avg_chunks = phrase_results.iter().map(|r| r.chunk_count).sum::<usize>() / phrase_results.len();
@@ -588,11 +626,13 @@ fn print_results(results: &[LatencyResult], config: &BenchConfig) {
     if !results.is_empty() {
         let overall_ttfa = results.iter().map(|r| r.ttfa_ms).sum::<f64>() / results.len() as f64;
         let overall_rtf = results.iter().map(|r| r.rtf).sum::<f64>() / results.len() as f64;
+        let overall_peak_rss = results.iter().map(|r| r.peak_rss_mb).sum::<f64>() / results.len() as f64;
 
         println!("─────────────────────────────────────────────────────────────────");
         println!("  OVERALL AVERAGES:");
         println!("    TTFA:     {:.1}ms (target: ~200ms)", overall_ttfa);
         println!("    RTF:      {:.2}x (target: 3-4x)", overall_rtf);
+        println!("    Peak RSS: {:.1} MB", overall_peak_rss);
         println!();
 
         // Pass/fail check against baselines
@@ -621,12 +661,14 @@ fn save_json_results(results: &[LatencyResult], path: &Path, config: &BenchConfi
     let json = format!(
         r#"{{
   "benchmark": "pocket_tts_latency",
+  "variant": "{}",
   "mode": "{}",
   "iterations": {},
   "timestamp": "{}",
   "summary": {{
     "avg_ttfa_ms": {:.2},
     "avg_rtf": {:.2},
+    "avg_peak_rss_mb": {:.2},
     "target_ttfa_ms": 200,
     "target_rtf": 3.5
   }},
@@ -634,11 +676,19 @@ fn save_json_results(results: &[LatencyResult], path: &Path, config: &BenchConfi
 {}
   ]
 }}"#,
-        if config.streaming { "streaming" } else { "sync" },
+        config.variant.as_deref().unwrap_or("default"),
+        if config.true_streaming {
+            "true_streaming"
+        } else if config.streaming {
+            "streaming"
+        } else {
+            "sync"
+        },
         config.iterations,
         chrono::Utc::now().to_rfc3339(),
         overall_ttfa,
         overall_rtf,
+        results.iter().map(|r| r.peak_rss_mb).sum::<f64>() / results.len() as f64,
         results_json.join(",\n")
     );
 

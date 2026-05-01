@@ -15,8 +15,8 @@
 //!   - tokenizer.model
 //!   - voices/ directory with voice embeddings
 
-use std::env;
 use std::collections::BTreeMap;
+use std::env;
 use std::fs::{self, File};
 use std::io::{Read as IoRead, Write};
 use std::path::{Path, PathBuf};
@@ -85,10 +85,7 @@ fn write_npy_2d(path: &Path, data: &[f32], rows: usize, cols: usize) -> Result<(
     file.write_all(&[0x93, b'N', b'U', b'M', b'P', b'Y'])?;
     file.write_all(&[0x01, 0x00])?;
 
-    let header = format!(
-        "{{'descr': '<f4', 'fortran_order': False, 'shape': ({}, {}), }}",
-        rows, cols
-    );
+    let header = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({}, {}), }}", rows, cols);
     let prefix_len = 10;
     let total_header_len = prefix_len + header.len() + 1;
     let padding_needed = (64 - (total_header_len % 64)) % 64;
@@ -860,11 +857,7 @@ fn export_voice_embedding_safetensors(path: &Path, voice: &VoiceEmbedding) -> Re
     let matrix = voice.embedding().to_vec2::<f32>()?;
     let flattened: Vec<f32> = matrix.into_iter().flatten().collect();
     let bytes: Vec<u8> = flattened.iter().flat_map(|value| value.to_le_bytes()).collect();
-    let view = safetensors::tensor::TensorView::new(
-        safetensors::Dtype::F32,
-        vec![1, rows, cols],
-        &bytes,
-    )?;
+    let view = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1, rows, cols], &bytes)?;
 
     let mut tensors = BTreeMap::new();
     tensors.insert("audio_prompt", view);

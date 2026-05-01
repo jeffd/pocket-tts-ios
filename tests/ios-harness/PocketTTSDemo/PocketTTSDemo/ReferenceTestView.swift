@@ -119,7 +119,7 @@ class ReferenceTestViewModel: ObservableObject {
                         self.generationTimeMs = elapsed
                         self.ttfaMs = ttfaMs
 
-                        // Convert raw float audio data to WAV format for playback
+                        // Convert raw float audio data to an iOS-compatible WAV for playback.
                         self.generatedAudioData = self.rawAudioToWav(audioData: audioData, sampleRate: sampleRate)
 
                         let sampleCount = audioData.count / MemoryLayout<Float>.size
@@ -152,17 +152,16 @@ class ReferenceTestViewModel: ObservableObject {
 
     @Published var ttfaMs: Double?
 
-    /// Convert raw float audio data to WAV format
-    /// The input audioData is already in 32-bit float format from the TTS engine
+    /// Convert raw float audio data to an iOS-compatible Int16 PCM WAV.
     private func rawAudioToWav(audioData: Data, sampleRate: UInt32) -> Data {
         var wavData = Data()
 
-        // WAV header
+        let samples = extractFloat32Samples(audioData)
         let numChannels: UInt16 = 1
-        let bitsPerSample: UInt16 = 32
+        let bitsPerSample: UInt16 = 16
         let byteRate = sampleRate * UInt32(numChannels) * UInt32(bitsPerSample / 8)
         let blockAlign = numChannels * (bitsPerSample / 8)
-        let dataSize = UInt32(audioData.count)
+        let dataSize = UInt32(samples.count * MemoryLayout<Int16>.size)
         let fileSize = 36 + dataSize
 
         // RIFF header
@@ -173,7 +172,7 @@ class ReferenceTestViewModel: ObservableObject {
         // fmt chunk
         wavData.append(contentsOf: "fmt ".utf8)
         wavData.append(contentsOf: withUnsafeBytes(of: UInt32(16).littleEndian) { Array($0) })
-        wavData.append(contentsOf: withUnsafeBytes(of: UInt16(3).littleEndian) { Array($0) }) // IEEE float
+        wavData.append(contentsOf: withUnsafeBytes(of: UInt16(1).littleEndian) { Array($0) }) // PCM
         wavData.append(contentsOf: withUnsafeBytes(of: numChannels.littleEndian) { Array($0) })
         wavData.append(contentsOf: withUnsafeBytes(of: sampleRate.littleEndian) { Array($0) })
         wavData.append(contentsOf: withUnsafeBytes(of: byteRate.littleEndian) { Array($0) })
@@ -184,10 +183,20 @@ class ReferenceTestViewModel: ObservableObject {
         wavData.append(contentsOf: "data".utf8)
         wavData.append(contentsOf: withUnsafeBytes(of: dataSize.littleEndian) { Array($0) })
 
-        // Sample data (already in correct format)
-        wavData.append(audioData)
+        for sample in samples {
+            var pcmSample = pcm16Sample(from: sample).littleEndian
+            wavData.append(contentsOf: withUnsafeBytes(of: &pcmSample) { Array($0) })
+        }
 
         return wavData
+    }
+
+    private func pcm16Sample(from sample: Float) -> Int16 {
+        let clamped = min(max(sample, -1.0), 1.0)
+        if clamped <= -1.0 {
+            return Int16.min
+        }
+        return Int16((clamped * Float(Int16.max)).rounded())
     }
 
     private func computeCorrelation(reference: Data, generated: Data) {
@@ -229,29 +238,76 @@ class ReferenceTestViewModel: ObservableObject {
     private func extractSamplesFromWav(_ data: Data) -> [Float] {
         guard data.count > 44 else { return [] }
 
-        // Find data chunk
+        var audioFormat: UInt16?
+        var bitsPerSample: UInt16?
         var offset = 12
-        while offset < data.count - 8 {
-            let chunkId = String(data: data.subdata(in: offset..<offset+4), encoding: .ascii) ?? ""
-            let chunkSize = data.subdata(in: offset+4..<offset+8).withUnsafeBytes {
-                $0.load(as: UInt32.self).littleEndian
+        while offset + 8 <= data.count {
+            let chunkId = String(data: data.subdata(in: offset..<offset + 4), encoding: .ascii) ?? ""
+            guard let chunkSize = readUInt32LE(data, at: offset + 4) else {
+                return []
             }
+            let chunkStart = offset + 8
+            let chunkEnd = min(chunkStart + Int(chunkSize), data.count)
 
-            if chunkId == "data" {
-                let sampleOffset = offset + 8
-                let sampleData = data.subdata(in: sampleOffset..<min(sampleOffset + Int(chunkSize), data.count))
-                let sampleCount = sampleData.count / MemoryLayout<Float>.size
-                var samples = [Float](repeating: 0, count: sampleCount)
-                _ = samples.withUnsafeMutableBytes { buffer in
-                    sampleData.copyBytes(to: buffer)
+            if chunkId == "fmt " {
+                audioFormat = readUInt16LE(data, at: chunkStart)
+                bitsPerSample = readUInt16LE(data, at: chunkStart + 14)
+            } else if chunkId == "data" {
+                let sampleData = data.subdata(in: chunkStart..<chunkEnd)
+                switch (audioFormat, bitsPerSample) {
+                case (1, 16):
+                    return extractInt16Samples(sampleData)
+                case (3, 32):
+                    return extractFloat32Samples(sampleData)
+                default:
+                    return []
                 }
-                return samples
             }
 
-            offset += 8 + Int(chunkSize)
+            offset = chunkEnd + (Int(chunkSize) % 2)
         }
 
         return []
+    }
+
+    private func readUInt16LE(_ data: Data, at offset: Int) -> UInt16? {
+        guard offset + 2 <= data.count else { return nil }
+        return UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+    }
+
+    private func readUInt32LE(_ data: Data, at offset: Int) -> UInt32? {
+        guard offset + 4 <= data.count else { return nil }
+        return UInt32(data[offset]) |
+            (UInt32(data[offset + 1]) << 8) |
+            (UInt32(data[offset + 2]) << 16) |
+            (UInt32(data[offset + 3]) << 24)
+    }
+
+    private func extractInt16Samples(_ data: Data) -> [Float] {
+        var samples: [Float] = []
+        samples.reserveCapacity(data.count / 2)
+
+        var offset = 0
+        while let rawValue = readUInt16LE(data, at: offset) {
+            let value = Int16(bitPattern: rawValue)
+            samples.append(Float(value) / Float(Int16.max))
+            offset += 2
+        }
+
+        return samples
+    }
+
+    private func extractFloat32Samples(_ data: Data) -> [Float] {
+        var samples: [Float] = []
+        samples.reserveCapacity(data.count / 4)
+
+        var offset = 0
+        while let rawValue = readUInt32LE(data, at: offset) {
+            samples.append(Float(bitPattern: rawValue))
+            offset += 4
+        }
+
+        return samples
     }
 
     func playReference() {

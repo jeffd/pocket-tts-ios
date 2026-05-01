@@ -34,7 +34,7 @@ A full-featured iOS demo app is included for testing and validation.
 </a>
 
 The demo app includes:
-- **Text-to-Speech Synthesis** with all 12 built-in voices
+- **Text-to-Speech Synthesis** with the full upstream 21-voice catalog
 - **Real-time Resource Monitoring** (memory, CPU, thermal state)
 - **Performance Metrics** (synthesis time, audio duration, RTF)
 - **Waveform Visualization** of generated audio
@@ -98,12 +98,16 @@ This creates:
 ```swift
 import Foundation
 
-// Initialize engine with model path
-let modelPath = Bundle.main.path(forResource: "kyutai-pocket-ios", ofType: nil)!
-let engine = try PocketTTSEngine(modelPath: modelPath)
+// Bundle the full Models/ directory and pick a shipped language pack at load time.
+let modelRootPath = Bundle.main.path(forResource: "Models", ofType: nil)!
+let tts = PocketTTSSwift(modelRootPath: modelRootPath, variant: "english")
+try await tts.load()
+
+let shippedVariants = PocketTTSSwift.variants
+let shippedVoices = PocketTTSSwift.voices
 
 // Configure
-let config = TTSConfig(
+let config = PocketTTSSwift.Config(
     voiceIndex: 0,  // Alba
     temperature: 0.7,
     topP: 0.9,
@@ -112,10 +116,10 @@ let config = TTSConfig(
     useFixedSeed: false,
     seed: 42
 )
-try engine.configure(config: config)
+try await tts.configure(config)
 
 // Synthesize
-let result = try engine.synthesize(text: "Hello, world!")
+let result = try await tts.synthesize(text: "Hello, world!")
 // result.audioData contains WAV bytes
 ```
 
@@ -123,43 +127,46 @@ let result = try engine.synthesize(text: "Hello, world!")
 
 The model files should be placed in:
 ```
-kyutai-pocket-ios/
-├── model.safetensors     # Main model weights (225MB)
-├── tokenizer.model       # SentencePiece tokenizer (60KB)
-└── voices/               # Voice embeddings (4.2MB)
-    ├── alba.safetensors
-    ├── marius.safetensors
-    ├── javert.safetensors
-    ├── jean.safetensors
-    ├── fantine.safetensors
-    ├── cosette.safetensors
-    ├── eponine.safetensors
-    ├── azelma.safetensors
-    ├── bill_boerst.safetensors
-    ├── caro_davy.safetensors
-    ├── peter_yearsley.safetensors
-    └── stuart_bell.safetensors
+Models/
+├── english/
+│   ├── config.yaml
+│   ├── model.safetensors
+│   ├── tokenizer.model
+│   └── voices/
+│       ├── alba.safetensors
+│       ├── anna.safetensors
+│       ├── ...
+│       └── vera.safetensors
+├── german/
+│   └── ...
+└── spanish_24l/
+    └── ...
 ```
+
+Legacy flat English bundles remain loadable for backwards compatibility, but new
+downloads and releases should ship the pack-based `Models/<variant>/...` layout.
 
 ## Features
 
-- **12 Built-in Voices**: Alba, Marius, Javert, Jean, Fantine, Cosette, Eponine, Azelma, Bill Boerst, Caro Davy, Peter Yearsley, Stuart Bell
+- **21 Upstream Preset Voices**: `alba`, `anna`, `azelma`, `bill_boerst`, `caro_davy`, `charles`, `cosette`, `eponine`, `eve`, `fantine`, `george`, `jane`, `javert`, `jean`, `marius`, `mary`, `michael`, `paul`, `peter_yearsley`, `stuart_bell`, `vera`
+- **Variant-Aware Loading**: Load English, German, Italian, Portuguese, Spanish, and preview 24-layer packs from one bundled `Models/` root
+- **Reference Audio Voice Cloning**: Preserved for cloning-enabled upstream packs
 - **Streaming Synthesis**: Low-latency audio generation with overlap-add
 - **Configurable**: Temperature, top-p, speed, consistency steps
 - **CPU Optimized**: Designed for efficient CPU inference
 
 ## Performance
 
-- Time to first audio (TTFA): ~200ms
-- Real-time factor (RTF): ~3-4x on iPhone 15 Pro
-- Memory usage: ~150MB during inference
+- Stable 6-layer packs remain the default recommendation for Apple devices.
+- Preview 24-layer packs should be benchmarked separately for TTFA, peak RSS,
+  and RTF before enabling them by default on-device.
 
 ### Latency Benchmarking
 
 Run latency tests to validate performance:
 ```bash
-./scripts/run-latency-bench.sh --streaming  # Measure TTFA
-./scripts/run-latency-bench.sh --all        # Test both modes
+./scripts/run-latency-bench.sh --variant english --streaming
+./scripts/run-latency-bench.sh --variant spanish_24l --all
 ```
 
 See [docs/LATENCY_TESTING.md](docs/LATENCY_TESTING.md) for detailed benchmarking instructions.

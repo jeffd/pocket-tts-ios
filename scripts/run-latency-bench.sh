@@ -5,6 +5,7 @@
 # Usage:
 #   ./scripts/run-latency-bench.sh                    # Run sync benchmark
 #   ./scripts/run-latency-bench.sh --streaming        # Run streaming benchmark (TTFA measurement)
+#   ./scripts/run-latency-bench.sh --variant german   # Run a specific language pack
 #   ./scripts/run-latency-bench.sh --all              # Run both modes
 #   ./scripts/run-latency-bench.sh --quick            # Quick 3-iteration test
 #
@@ -17,7 +18,8 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-MODEL_DIR="${MODEL_DIR:-$PROJECT_DIR/../kyutai-pocket-ios}"
+MODEL_DIR="${MODEL_DIR:-$PROJECT_DIR/models/kyutai-pocket-ios}"
+MODEL_VARIANT="${MODEL_VARIANT:-}"
 OUTPUT_DIR="$PROJECT_DIR/benchmark-results"
 ITERATIONS=5
 WARMUP=1
@@ -57,11 +59,13 @@ usage() {
     echo "  --iterations N      Number of iterations per phrase (default: 5)"
     echo "  --warmup N          Warmup iterations (default: 1)"
     echo "  --model-dir PATH    Path to model directory"
+    echo "  --variant SLUG      Optional model pack slug inside the model root"
     echo "  --output-dir PATH   Directory for JSON results"
     echo "  --help, -h          Show this help message"
     echo ""
     echo "Environment Variables:"
-    echo "  MODEL_DIR           Path to model directory (default: ../kyutai-pocket-ios)"
+    echo "  MODEL_DIR           Path to model directory (default: ./models/kyutai-pocket-ios)"
+    echo "  MODEL_VARIANT       Optional model pack slug"
     echo ""
 }
 
@@ -98,6 +102,10 @@ while [[ $# -gt 0 ]]; do
             MODEL_DIR="$2"
             shift 2
             ;;
+        --variant)
+            MODEL_VARIANT="$2"
+            shift 2
+            ;;
         --output-dir)
             OUTPUT_DIR="$2"
             shift 2
@@ -127,6 +135,9 @@ fi
 
 echo "Configuration:"
 echo "  Model directory: $MODEL_DIR"
+if [[ -n "$MODEL_VARIANT" ]]; then
+    echo "  Variant:         $MODEL_VARIANT"
+fi
 echo "  Iterations:      $ITERATIONS"
 echo "  Warmup:          $WARMUP"
 echo "  Output directory: $OUTPUT_DIR"
@@ -151,7 +162,12 @@ TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 
 run_benchmark() {
     local mode=$1
-    local json_file="$OUTPUT_DIR/latency_${mode}_${TIMESTAMP}.json"
+    local variant_label="${MODEL_VARIANT:-default}"
+    local json_file="$OUTPUT_DIR/latency_${mode}_${variant_label}_${TIMESTAMP}.json"
+    local variant_args=()
+    if [[ -n "$MODEL_VARIANT" ]]; then
+        variant_args=(--variant "$MODEL_VARIANT")
+    fi
 
     echo -e "${BLUE}Running $mode benchmark...${NC}"
     echo ""
@@ -161,6 +177,7 @@ run_benchmark() {
             --model-dir "$MODEL_DIR" \
             --iterations "$ITERATIONS" \
             --warmup "$WARMUP" \
+            "${variant_args[@]}" \
             --streaming \
             --json "$json_file"
     else
@@ -168,6 +185,7 @@ run_benchmark() {
             --model-dir "$MODEL_DIR" \
             --iterations "$ITERATIONS" \
             --warmup "$WARMUP" \
+            "${variant_args[@]}" \
             --json "$json_file"
     fi
 

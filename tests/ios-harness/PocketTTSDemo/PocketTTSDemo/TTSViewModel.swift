@@ -271,14 +271,18 @@ class TTSViewModel: ObservableObject {
         }
     }
 
-    /// Build a WAV file from raw float samples
+    /// Build an iOS-compatible Int16 PCM WAV file from raw float samples.
     private func buildWav(samples: [Float], sampleRate: UInt32) -> Data {
         var data = Data()
 
-        // WAV header for 32-bit float
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let bytesPerSample = UInt32(bitsPerSample / 8)
         let numSamples = UInt32(samples.count)
-        let dataSize = numSamples * 4  // 4 bytes per float
+        let dataSize = numSamples * bytesPerSample
         let fileSize = 36 + dataSize
+        let byteRate = sampleRate * UInt32(numChannels) * bytesPerSample
+        let blockAlign = numChannels * (bitsPerSample / 8)
 
         // RIFF header
         data.append(contentsOf: "RIFF".utf8)
@@ -288,13 +292,12 @@ class TTSViewModel: ObservableObject {
         // fmt chunk
         data.append(contentsOf: "fmt ".utf8)
         data.append(contentsOf: withUnsafeBytes(of: UInt32(16).littleEndian) { Array($0) })  // chunk size
-        data.append(contentsOf: withUnsafeBytes(of: UInt16(3).littleEndian) { Array($0) })   // format: IEEE float
-        data.append(contentsOf: withUnsafeBytes(of: UInt16(1).littleEndian) { Array($0) })   // channels
+        data.append(contentsOf: withUnsafeBytes(of: UInt16(1).littleEndian) { Array($0) })   // format: PCM
+        data.append(contentsOf: withUnsafeBytes(of: numChannels.littleEndian) { Array($0) })
         data.append(contentsOf: withUnsafeBytes(of: sampleRate.littleEndian) { Array($0) })  // sample rate
-        let byteRate = sampleRate * 4  // bytes per second
         data.append(contentsOf: withUnsafeBytes(of: byteRate.littleEndian) { Array($0) })
-        data.append(contentsOf: withUnsafeBytes(of: UInt16(4).littleEndian) { Array($0) })   // block align
-        data.append(contentsOf: withUnsafeBytes(of: UInt16(32).littleEndian) { Array($0) })  // bits per sample
+        data.append(contentsOf: withUnsafeBytes(of: blockAlign.littleEndian) { Array($0) })
+        data.append(contentsOf: withUnsafeBytes(of: bitsPerSample.littleEndian) { Array($0) })
 
         // data chunk
         data.append(contentsOf: "data".utf8)
@@ -302,10 +305,19 @@ class TTSViewModel: ObservableObject {
 
         // Sample data
         for sample in samples {
-            data.append(contentsOf: withUnsafeBytes(of: sample) { Array($0) })
+            var pcmSample = pcm16Sample(from: sample).littleEndian
+            data.append(contentsOf: withUnsafeBytes(of: &pcmSample) { Array($0) })
         }
 
         return data
+    }
+
+    private func pcm16Sample(from sample: Float) -> Int16 {
+        let clamped = min(max(sample, -1.0), 1.0)
+        if clamped <= -1.0 {
+            return Int16.min
+        }
+        return Int16((clamped * Float(Int16.max)).rounded())
     }
 
     func playAudio() {
@@ -373,59 +385,90 @@ class TTSViewModel: ObservableObject {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].path
     }
 
-    /// Extract float samples from WAV data for waveform display
-    /// The WAV from Rust uses 32-bit float samples
+    /// Extract float samples from WAV data for waveform display.
     private func extractSamplesFromWav(_ data: Data) -> [Float] {
-        // WAV header structure:
-        // 0-3: "RIFF"
-        // 4-7: file size - 8
-        // 8-11: "WAVE"
-        // 12-15: "fmt "
-        // 16-19: fmt chunk size (16 for PCM)
-        // 20-21: audio format (3 = IEEE float)
-        // 22-23: num channels
-        // 24-27: sample rate
-        // 28-31: byte rate
-        // 32-33: block align
-        // 34-35: bits per sample
-        // 36-39: "data"
-        // 40-43: data size
-        // 44+: audio samples
-
         guard data.count > 44 else {
             print("[PocketTTS] WAV data too short: \(data.count) bytes")
             return []
         }
 
-        // Find the "data" chunk (may not be at fixed offset)
-        var dataOffset = 12  // Start after "RIFF" + size + "WAVE"
-        while dataOffset < data.count - 8 {
-            let chunkId = String(data: data.subdata(in: dataOffset..<dataOffset+4), encoding: .ascii) ?? ""
-            let chunkSize = data.subdata(in: dataOffset+4..<dataOffset+8).withUnsafeBytes {
-                $0.load(as: UInt32.self).littleEndian
+        var audioFormat: UInt16?
+        var bitsPerSample: UInt16?
+        var dataOffset = 12
+
+        while dataOffset + 8 <= data.count {
+            let chunkId = String(data: data.subdata(in: dataOffset..<dataOffset + 4), encoding: .ascii) ?? ""
+            guard let chunkSize = readUInt32LE(data, at: dataOffset + 4) else {
+                return []
             }
+            let sampleDataOffset = dataOffset + 8
+            let sampleDataEnd = min(sampleDataOffset + Int(chunkSize), data.count)
 
-            if chunkId == "data" {
-                // Found the data chunk
-                let sampleDataOffset = dataOffset + 8
-                let sampleData = data.subdata(in: sampleDataOffset..<min(sampleDataOffset + Int(chunkSize), data.count))
-
-                // Convert bytes to Float (32-bit float samples)
-                let sampleCount = sampleData.count / MemoryLayout<Float>.size
-                var samples = [Float](repeating: 0, count: sampleCount)
-                _ = samples.withUnsafeMutableBytes { buffer in
-                    sampleData.copyBytes(to: buffer)
+            if chunkId == "fmt " {
+                audioFormat = readUInt16LE(data, at: sampleDataOffset)
+                bitsPerSample = readUInt16LE(data, at: sampleDataOffset + 14)
+            } else if chunkId == "data" {
+                let sampleData = data.subdata(in: sampleDataOffset..<sampleDataEnd)
+                let samples: [Float]
+                switch (audioFormat, bitsPerSample) {
+                case (1, 16):
+                    samples = extractInt16Samples(sampleData)
+                case (3, 32):
+                    samples = extractFloat32Samples(sampleData)
+                default:
+                    print("[PocketTTS] Unsupported WAV format: \(String(describing: audioFormat)), bits: \(String(describing: bitsPerSample))")
+                    return []
                 }
 
-                print("[PocketTTS] Extracted \(sampleCount) samples from WAV (data at offset \(sampleDataOffset))")
+                print("[PocketTTS] Extracted \(samples.count) samples from WAV (data at offset \(sampleDataOffset))")
                 return samples
             }
 
-            dataOffset += 8 + Int(chunkSize)
+            dataOffset = sampleDataEnd + (Int(chunkSize) % 2)
         }
 
         print("[PocketTTS] Could not find 'data' chunk in WAV")
         return []
+    }
+
+    private func readUInt16LE(_ data: Data, at offset: Int) -> UInt16? {
+        guard offset + 2 <= data.count else { return nil }
+        return UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+    }
+
+    private func readUInt32LE(_ data: Data, at offset: Int) -> UInt32? {
+        guard offset + 4 <= data.count else { return nil }
+        return UInt32(data[offset]) |
+            (UInt32(data[offset + 1]) << 8) |
+            (UInt32(data[offset + 2]) << 16) |
+            (UInt32(data[offset + 3]) << 24)
+    }
+
+    private func extractInt16Samples(_ data: Data) -> [Float] {
+        var samples: [Float] = []
+        samples.reserveCapacity(data.count / 2)
+
+        var offset = 0
+        while let rawValue = readUInt16LE(data, at: offset) {
+            let value = Int16(bitPattern: rawValue)
+            samples.append(Float(value) / Float(Int16.max))
+            offset += 2
+        }
+
+        return samples
+    }
+
+    private func extractFloat32Samples(_ data: Data) -> [Float] {
+        var samples: [Float] = []
+        samples.reserveCapacity(data.count / 4)
+
+        var offset = 0
+        while let rawValue = readUInt32LE(data, at: offset) {
+            samples.append(Float(bitPattern: rawValue))
+            offset += 4
+        }
+
+        return samples
     }
 }
 

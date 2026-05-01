@@ -10,7 +10,7 @@ The screenshot above shows the PocketTTS Demo app after completing a synthesis:
 
 - **System Resources** panel displays real-time memory usage, CPU load, and thermal state
 - **Text Input** field where you enter text to synthesize
-- **Voice Selector** with 12 built-in voices
+- **Voice Selector** with the full 21-voice upstream catalog
 - **Status Bar** shows model load time and synthesis results
 - **Performance Metrics** display synthesis time, audio duration, and real-time factor (RTF)
 - **Synthesize Button** triggers TTS generation
@@ -20,7 +20,7 @@ The screenshot above shows the PocketTTS Demo app after completing a synthesis:
 ## Features
 
 - **Text-to-Speech Synthesis**: Enter any text and synthesize speech
-- **Voice Selection**: Choose from 12 built-in voices (Alba, Marius, Javert, Jean, Fantine, Cosette, Eponine, Azelma, Bill Boerst, Caro Davy, Peter Yearsley, Stuart Bell)
+- **Voice Selection**: Choose from the 21 shipped upstream voices
 - **Real-time Resource Monitoring**:
   - Memory usage (system and app)
   - CPU utilization
@@ -90,10 +90,12 @@ ios-harness/
         ├── PocketTTSSwift.swift     # High-level async Swift API
         ├── Info.plist               # App configuration
         └── Models/                  # Model files (folder reference)
-            ├── model.safetensors        # Main FlowLM model (~225MB)
-            ├── tokenizer.model          # SentencePiece tokenizer
-            └── voices/
-                └── alba.safetensors     # Voice embedding
+            ├── english/
+            │   ├── config.yaml
+            │   ├── model.safetensors
+            │   ├── tokenizer.model
+            │   └── voices/
+            └── <other-variant>/
 ```
 
 ## Architecture

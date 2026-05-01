@@ -62,14 +62,15 @@ echo "Copying model files..."
 MODELS_DIR="$PROJECT_DIR/models/kyutai-pocket-ios"
 if [ -d "$MODELS_DIR" ]; then
     mkdir -p "$OUTPUT_DIR/$RELEASE_NAME/Models"
-    cp "$MODELS_DIR/model.safetensors" "$OUTPUT_DIR/$RELEASE_NAME/Models/"
-    cp "$MODELS_DIR/tokenizer.model" "$OUTPUT_DIR/$RELEASE_NAME/Models/"
-    if [ -d "$MODELS_DIR/voices" ]; then
-        cp -r "$MODELS_DIR/voices" "$OUTPUT_DIR/$RELEASE_NAME/Models/"
+    if ! find "$MODELS_DIR" -mindepth 2 -maxdepth 2 -name model.safetensors | grep -q .; then
+        echo "Error: No language packs found under $MODELS_DIR"
+        echo "Expected: Models/<variant>/model.safetensors"
+        exit 1
     fi
+    cp -r "$MODELS_DIR/." "$OUTPUT_DIR/$RELEASE_NAME/Models/"
 else
     echo "Error: Model files not found at $MODELS_DIR"
-    echo "Expected: model.safetensors, tokenizer.model, voices/"
+    echo "Expected: <variant>/config.yaml, model.safetensors, tokenizer.model, voices/"
     exit 1
 fi
 
@@ -121,17 +122,24 @@ Model files are included in the `Models/` folder:
 
 ```
 Models/
-├── model.safetensors     # Main model (~225MB)
-├── tokenizer.model       # Tokenizer (~60KB)
-└── voices/               # Voice embeddings
-    └── alba.safetensors
+└── english/
+    ├── config.yaml
+    ├── model.safetensors
+    ├── tokenizer.model
+    └── voices/
+        ├── alba.safetensors
+        └── ... 20 more upstream preset voices
 ```
 
-Add this folder to your Xcode project and ensure it's copied to the app bundle.
+Add the full `Models/` folder to your app bundle. Load either a specific pack
+directory or use the variant-aware API from the root.
 
 ## Available Voices
 
-0. Alba, 1. Marius, 2. Javert, 3. Jean, 4. Fantine, 5. Cosette, 6. Eponine, 7. Azelma
+21 upstream preset voices are bundled per pack:
+`alba`, `anna`, `azelma`, `bill_boerst`, `caro_davy`, `charles`, `cosette`,
+`eponine`, `eve`, `fantine`, `george`, `jane`, `javert`, `jean`, `marius`,
+`mary`, `michael`, `paul`, `peter_yearsley`, `stuart_bell`, `vera`.
 
 ## License
 
